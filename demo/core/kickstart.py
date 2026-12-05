@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import re
 
-from . import llm
+from . import llm, loop, memory
 from .kick_prompts import (BASE, FALLBACK, FALLBACK_LOW, FALLBACK_SAY, MODE_RULE, QUESTIONS_ASK, REVISE_ASK,
                            REVISE_OUT, ROUTE_ASK)
 from .scenes import TONE
@@ -55,9 +55,33 @@ def _row(st: Store, rid: str) -> dict | None:
     return d
 
 
+def _card_context(st: Store, cid: str) -> dict:
+    c = loop.get_card(st, cid)
+    if not c or not st.c.execute(f"SELECT 1 FROM step WHERE id=? AND status='todo' AND {loop.LIVE_CARD}", (cid,)).fetchone():
+        return {}
+    wish = st.c.execute("SELECT title FROM wish WHERE id=?", (c["wish_id"],)).fetchone()
+    station = st.c.execute("SELECT title FROM milestone WHERE id=? AND wish_id=?", (c["milestone_id"], c["wish_id"])).fetchone()
+    return {"step_id": cid, "step": c["title"], "why": c["why"] or "", "wish": wish[0] if wish else "",
+            "station": station[0] if station else "", "starter": c["starter"] or ""}
+
+
+def _valid_run(st: Store, run: dict) -> bool:
+    ctx = run["ctx"]
+    cid = ctx.get("step_id")
+    if not cid:
+        return True
+    current = _card_context(st, cid)
+    if current and all(value == current.get(k) for k, value in ctx.items()):
+        if "starter" in ctx or run["task"] == clip(current["starter"] or current["step"], 40):
+            return True
+    _wipe(run)
+    _save(st, run)
+    return False
+
+
 def _get(st: Store, rid: str, active: bool = True) -> dict:
     run = _row(st, rid)
-    if not run or (active and run["status"] != "active"):
+    if not run or (active and (run["status"] != "active" or not _valid_run(st, run))):
         raise KeyError(rid)
     return run
 
@@ -97,7 +121,7 @@ def home(st: Store) -> dict:
     if act:
         t = parse_iso(act["updated_at"])
         run = _row(st, act["id"])
-        if t and (now() - t).total_seconds() < 6 * 3600 and run["route"]:
+        if t and (now() - t).total_seconds() < 6 * 3600 and _valid_run(st, run) and run["route"]:
             active = public(run)
         elif t and (now() - t).total_seconds() >= 6 * 3600:
             # 做到一半直接关了页面、过了 6 小时不会再接着做：和中途关掉一样，这次的回答和路线不留
@@ -123,16 +147,15 @@ def _wipe(run: dict) -> None:
 # ---------------------------------------------------------------- 开始 ----
 
 def start(st: Store, task: str, mode: str = "default", step_id: str = "") -> dict:
+    ctx = _card_context(st, step_id) if step_id else {}
+    if step_id and not ctx:
+        raise ValueError("这张任务卡已经变了，请从计划里重新开始")
+    if ctx:
+        task = ctx["starter"] or ctx["step"]
     task = clip(re.sub(r"\s+", " ", task or "").strip(), 40)
     if not task:
         raise ValueError("先写一件想做的事")
     mode = mode if mode in MODES else "default"
-    ctx = {}
-    if step_id:
-        s = st.c.execute("SELECT id, title, why, wish_id FROM step WHERE id=?", (step_id,)).fetchone()
-        if s:
-            w = st.c.execute("SELECT title FROM wish WHERE id=?", (s["wish_id"] or "",)).fetchone()
-            ctx = {"step_id": s["id"], "step": s["title"], "why": s["why"] or "", "wish": w["title"] if w else ""}
     _close_others(st)
     rid = new_id("k")
     with st.lock:
@@ -285,7 +308,7 @@ def _context(st: Store, run: dict) -> str:
         lines.append(f"TA 一天里比较有精神的时候：{p['energy_time']}")
     if p.get("chat_style"):
         lines.append(f"TA 希望你怎么陪：{p['chat_style']}")
-    pins = st.pinned(300)
+    pins = memory.context_entries(st, st.pinned(300))
     if pins:
         lines.append("TA 的基本情况（记住的要点）：" + "；".join(m["text"] for m in pins))
     cur_w = p.get("current_wish") or ""
@@ -293,7 +316,7 @@ def _context(st: Store, run: dict) -> str:
     if wishes:
         lines.append("TA 的愿望：" + "、".join(f"「{w['title']}」" + ("（现在主要在做）" if w["id"] == cur_w else "") for w in wishes))
     seen = {m["id"] for m in pins}
-    mems = [m["text"] for m in st.search(run["task"], k=4) if m["id"] not in seen][:3]
+    mems = [m["text"] for m in memory.context_entries(st, st.search(run["task"], k=8)) if m["id"] not in seen][:3]
     if mems:
         lines.append("可能和这件事有关的记忆：" + "；".join(mems))
     past = history(st, run["task"], k=2)
@@ -402,16 +425,21 @@ def entries(st: Store, limit: int = 30) -> list[dict]:
 def on_day(st: Store, day: str) -> list[dict]:
     """夜里整理用：这一天存下的启动经历，连同 TA 在里面说过的原话（改受保护记忆时要拿原话当依据）。"""
     out = []
-    for r in st.c.execute("SELECT text, data FROM kick_memory WHERE day=? ORDER BY created_at", (day,)):
+    gone = memory.forgotten(st)
+    for r in st.c.execute("SELECT text, data, created_at FROM kick_memory WHERE day=? ORDER BY created_at", (day,)):
         d = loads(r["data"] or "", {}) or {}
         said = [x.get("text") for x in d.get("log", []) if x.get("text")] + list((d.get("answers") or {}).values())
-        out.append({"text": r["text"], "said": [s for s in said if s]})
+        clean = memory.redact_fields({"text": r["text"], "said": said}, r["created_at"], gone, "text", "said")
+        if clean["text"]:
+            out.append(clean)
     return out
 
 
 def history(st: Store, query: str = "", k: int = 4) -> list[dict]:
     """按关键词找存下的启动经历（中文按两个字一组打分）；没给关键词就是最近几次。"""
-    rows = [dict(r) for r in st.c.execute("SELECT id, day, task, text, created_at FROM kick_memory ORDER BY created_at DESC LIMIT 200")]
+    gone = memory.forgotten(st)
+    rows = [item for r in st.c.execute("SELECT id, day, task, text, created_at FROM kick_memory ORDER BY created_at DESC LIMIT 200")
+            if (item := memory.redact_fields(dict(r), r["created_at"], gone, "task", "text"))["text"]]
     q = re.sub(r"[\s，。,.!?！？、；;：:「」]+", "", query or "")
     if not q:
         return rows[:k]

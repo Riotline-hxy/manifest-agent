@@ -1,7 +1,7 @@
 // 开屏：每次打开 App 先见到小光。点它会凹一下，按住能捏一捏，快速点两下换个表情或动作；
 // 下面一句暖心话，三个入口直接去聊天、计划、小镇。一个浏览器标签页只出现一次（刷新不再打扰）。
 import { state, go } from "../store.js";
-import { esc, tile } from "../ui.js";
+import { esc, icon, tile } from "../ui.js";
 import { mountBall } from "../ball.js";
 
 const LINES = ["慢一点也算数。", "做到一小步，就值得被夸。", "你说过的，我都记着。", "不用完美，只要还在走。", "累了就先歇一会儿，我在。"];
@@ -20,6 +20,7 @@ export function showSplash() {
   const el = document.createElement("div");
   el.className = "splash";
   el.innerHTML = `
+    <button class="icon-btn sp-calendar" data-go="plan" data-calendar title="打开时间表" aria-label="打开时间表">${icon("calendar")}</button>
     <div class="sp-inner">
       <div class="sp-hello" style="--i:0">${hello}${name ? `，${esc(name)}` : ""}</div>
       <div class="sp-ball"></div>
@@ -52,7 +53,7 @@ export function showSplash() {
     const to = b.dataset.go;
     el.classList.add("leaving");
     document.body.classList.remove("splash-on");
-    if (to !== state.route) go(to);
+    if (to !== state.route) go(to, { tab: b.hasAttribute("data-calendar") ? "week" : "star" });
     setTimeout(() => { ball.destroy(); el.remove(); }, 420);
   }));
 }

@@ -6,10 +6,10 @@
   - 等级只升不降：前几级很快，往后每级多 15 经验，到 500 为止（满额大约三天一级）。
     老账号按旧算法到过的等级记成「保底」，换算法也不会掉级。
     等级决定小镇的土地有多大、能建哪些东西（town.py）。
-  - 金币跟着真实做成的事走：完成小步、习惯打卡、到达里程碑、留下瞬间、做完练习，每类每天有上限。
+  - 金币跟着真实做成的事走：做完日程卡、到达里程碑、留下瞬间、做完练习，每类每天有上限。
     和小光聊天只给经验、不给金币，免得为了金币刷聊天。
   - 每日任务每天四件：一件固定（行动），三件从任务池里按天轮换，只挑这个人用得上的；做了真实的事就自动完成、
-    自动发经验和金币，每天 0 点换新，一天只发一次。它们和愿望里的小步是两套东西，换新不会碰小步。
+    自动发经验和金币，每天 0 点换新，一天只发一次。它们和日程卡是两套东西，换新不会碰日程表。
   - 第一次做成一件真实的事，送一份「第一份建材」，正好够盖第一栋小木屋。
   - 休息不扣任何东西。偷懒日里每日任务的行动类先暂停，不挡全勤奖励。
   - 发经验、发金币、结算每日任务在同一个事务里完成；按 ref 去重，重复请求不会多发。
@@ -27,7 +27,7 @@ LEVEL_BASE, LEVEL_STEP, LEVEL_CAP = 40, 15, 500   # 从 Lv n 升到 n+1 要 40 +
 _UNCAPPED = -(-(LEVEL_CAP - LEVEL_BASE) // LEVEL_STEP)  # 前 31 级还没到 500
 
 SOURCES = {
-    "action": {"label": "行动", "cap": SOURCE_CAP, "amount": 10, "hint": "完成小步、习惯打卡或到达里程碑"},
+    "action": {"label": "行动", "cap": SOURCE_CAP, "amount": 10, "hint": "做完日程卡或到达里程碑"},
     "good": {"label": "瞬间", "cap": SOURCE_CAP, "amount": 6, "hint": "留下一个瞬间"},   # key 沿用 good：以前的账都记在这里
     "practice": {"label": "练习", "cap": SOURCE_CAP, "amount": 12, "hint": "场景 / 冥想 / 感恩"},
     "checkin": {"label": "陪伴", "cap": SOURCE_CAP, "amount": 8, "hint": "每天来聊一次"},
@@ -48,20 +48,20 @@ COIN_LABEL = {"action": "行动", "milestone": "里程碑", "record": "瞬间", 
 FIRST_GIFT = 40                 # = 小木屋的价钱
 
 # ---- 每日任务池：slot 决定它坐哪一格；needs 是「用得上才出现」；act 表示偷懒日暂停 ----
-DAILY = {
-    "act": {"slot": "core", "label": "完成 1 个小步或打一次卡", "hint": "愿望里的小步、习惯、里程碑都算", "xp": 5, "coins": 10, "go": "plan", "act": True},
+DAILY = {   # v4：行动类任务都对着「今天的日程表」说，用户一看就知道去哪做、做什么
+    "act": {"slot": "core", "label": "完成今天日程里的 1 张卡", "hint": "在蜕变计划的时间表或侧边栏「今天」里打勾", "xp": 5, "coins": 10, "go": "plan", "act": True},
+    "today0": {"slot": "core", "label": "给今天排 1 张日程卡", "hint": "从待安排里拖一张到今天", "xp": 5, "coins": 10, "go": "plan", "needs": "today_empty"},
     "moment": {"slot": "record", "label": "留下一个瞬间", "hint": "一句话或一张照片，今天想记住的一刻", "xp": 5, "coins": 8, "go": "moments"},
     "pick": {"slot": "explore", "label": "做今天推荐的练习", "hint": "点子页最上面那张", "xp": 8, "coins": 12, "go": "ideas", "weight": 3},
-    "practice": {"slot": "explore", "label": "做 1 次练习", "hint": "冥想、感恩、显化你的愿望，挑一个", "xp": 8, "coins": 12, "go": "ideas"},
+    "practice": {"slot": "explore", "label": "做 1 次练习", "hint": "冥想、感恩、两难怎么选，挑一个", "xp": 8, "coins": 12, "go": "ideas"},
     "read": {"slot": "explore", "label": "在心灵学堂读一篇", "hint": "挑一篇还没读过的", "xp": 8, "coins": 12, "go": "academy", "needs": "unread"},
-    "plan": {"slot": "explore", "label": "给愿望想一个新的小步", "hint": "自己加，或者让小光帮你想", "xp": 8, "coins": 12, "go": "plan", "needs": "few_steps", "weight": 3},
-    "act3": {"slot": "stretch", "label": "今天做到 3 件行动", "hint": "小步、打卡、里程碑加起来", "xp": 10, "coins": 18, "go": "plan", "act": True},
+    "plan": {"slot": "explore", "label": "排好明天的日程", "hint": "至少给明天排 1 张卡", "xp": 8, "coins": 12, "go": "plan", "needs": "pool", "weight": 3},
+    "allday": {"slot": "stretch", "label": "完成今天日程表上的全部卡", "hint": "今天排的都打上勾", "xp": 12, "coins": 20, "go": "plan", "act": True, "needs": "today2", "weight": 4},
+    "act3": {"slot": "stretch", "label": "今天完成 3 张日程卡", "hint": "时间表上的卡，做完就打勾", "xp": 10, "coins": 18, "go": "plan", "act": True, "needs": "today3"},
     "record2": {"slot": "stretch", "label": "留下 2 个瞬间", "hint": "一句话或一张照片都算", "xp": 10, "coins": 18, "go": "moments"},
-    "wish2": {"slot": "stretch", "label": "在 2 个愿望上都往前走一步", "hint": "两个愿望各做一件", "xp": 10, "coins": 18, "go": "plan", "act": True, "needs": "wishes2"},
-    "habit2": {"slot": "stretch", "label": "给 2 个不同的习惯打卡", "hint": "习惯在蜕变计划的「今天」里", "xp": 10, "coins": 18, "go": "plan", "act": True, "needs": "habits2"},
 }
 SLOTS = ("core", "record", "explore", "stretch")
-RETIRED = {"meme": "moment", "good": "moment", "reflect": "practice"}   # 下线的任务（内心戏、好消息、阶段回望）→ 同一格里顶上的那个（当天已经定好的四件事不用整个重排）
+RETIRED = {"meme": "moment", "good": "moment", "reflect": "practice", "wish2": "act3", "habit2": "act3"}   # 下线的任务（内心戏、好消息、阶段回望）→ 同一格里顶上的那个（当天已经定好的四件事不用整个重排）
 DAILY_BONUS = {"xp": 10, "coins": 20}
 
 
@@ -152,37 +152,46 @@ def _first_gift(st) -> int:
 # ---------------------------------------------------------------- 每日任务 ----
 
 def _facts(st, day: str) -> dict:
-    """今天真实发生、真记上经验的事（重复的、撤销又重做的都不算）。"""
-    rows = [dict(r) for r in st.c.execute("SELECT source, ref FROM xp WHERE day=? AND amount>0 AND source!='daily'", (day,))]
-    act = [r["ref"] for r in rows if r["source"] == "action"]
-    good = [r["ref"] for r in rows if r["source"] == "good"]
-    first = st.c.execute("SELECT id FROM wish WHERE archived=0 ORDER BY sort, created_at LIMIT 1").fetchone()
-    first = first[0] if first else ""
-    wishes = set()
-    for ref in act:
-        kind, _, rest = ref.partition(":")
-        oid = rest.split(":")[0]
-        table = {"step": "step", "habit": "habit", "ms": "milestone"}.get(kind)
-        if table:
-            r = st.c.execute(f"SELECT wish_id FROM {table} WHERE id=?", (oid,)).fetchone()
-            wishes.add((r[0] if r else "") or first)
-    moments = [ref for ref in good if ref.startswith("moment:")]
-    scenes = []
-    for r in rows:
-        if r["source"] == "practice" and r["ref"].startswith("scene:"):
-            s = st.c.execute("SELECT scene FROM scene_run WHERE id=?", (r["ref"][6:],)).fetchone()
-            scenes.append(s[0] if s else "")
-        elif r["source"] == "practice" and r["ref"].startswith("kick:"):
-            scenes.append("kickstart")
+    """今日任务读取真实进度，经验账本负责奖励上限和去重。"""
+    from .loop import completion_day
+
     like = day + "%"
+    rows = [dict(r) for r in st.c.execute("SELECT source, ref FROM xp WHERE day=? AND amount>0 AND source!='daily'", (day,))]
+    good = [r["ref"] for r in rows if r["source"] == "good"]
+    cards = [dict(r) for r in st.c.execute("SELECT * FROM step WHERE status='done' AND done_at LIKE ?", (like,))]
+    reached = st.c.execute("SELECT wish_id FROM milestone WHERE status='done' AND done_at LIKE ?", (like,)).fetchall()
+    card_logs = {(c["habit_id"], completion_day(c)) for c in cards if c["habit_id"]}
+    extra_logs = [r for r in st.c.execute("SELECT l.habit_id,l.day,h.wish_id FROM habit_log l JOIN habit h ON h.id=l.habit_id "
+                                        "WHERE l.created_at LIKE ?", (like,))
+                  if (r["habit_id"], r["day"]) not in card_logs]
+    wishes = {r["wish_id"] for r in [*cards, *reached, *extra_logs] if r["wish_id"]}
+    habits = {r["habit_id"] for r in [*cards, *extra_logs] if r["habit_id"]}
+    moments = [ref for ref in good if ref.startswith("moment:")]
+    scenes = [r[0] for r in st.c.execute("SELECT scene FROM scene_run WHERE status='done' "
+                                         "AND COALESCE(done_at,created_at) LIKE ?", (like,))]
+    scenes.extend("kickstart" for r in rows if r["source"] == "practice" and r["ref"].startswith("kick:"))
     return {
-        "act": len(act), "wishes": len(wishes - {""}),
-        "habits": len({ref.split(":")[1] for ref in act if ref.startswith("habit:")}),
+        "act": len(cards) + len(reached) + len(extra_logs), "wishes": len(wishes),
+        "habits": len(habits),
         "moment": len(moments), "records": len(moments),
         "practice": len(scenes), "scenes": scenes,
         "read": st.c.execute("SELECT COUNT(*) FROM article_read WHERE at LIKE ?", (like,)).fetchone()[0],
-        "steps_added": st.c.execute("SELECT COUNT(*) FROM step WHERE created_at LIKE ?", (like,)).fetchone()[0],
+        "steps_added": st.c.execute(
+            "SELECT COUNT(*) FROM step WHERE created_at LIKE ? AND coalesce(habit_id,'')='' AND wish_id!='' AND status!='dropped'",
+            (like,)).fetchone()[0] + st.c.execute(
+            "SELECT COUNT(*) FROM habit WHERE created_at LIKE ? AND wish_id!='' AND archived=0", (like,)).fetchone()[0],
+        **_today_cards(st, day),
     }
+
+
+def _today_cards(st, day: str) -> dict:
+    """今天日程表上的卡：排在今天、有时间的（做完的也算在今天）。"""
+    from datetime import date, timedelta
+    rows = st.c.execute("SELECT status FROM step WHERE scheduled_day=? AND start_at!='' AND status IN ('todo','done')", (day,)).fetchall()
+    tm = (date.fromisoformat(day) + timedelta(days=1)).isoformat()
+    return {"today_total": len(rows), "today_done": sum(r[0] == "done" for r in rows),
+            "tomorrow": st.c.execute("SELECT COUNT(*) FROM step WHERE scheduled_day=? AND start_at!='' AND status IN ('todo','done')",
+                                     (tm,)).fetchone()[0]}
 
 
 def _done(tid: str, f: dict, scene: str) -> bool:
@@ -190,22 +199,30 @@ def _done(tid: str, f: dict, scene: str) -> bool:
         "act": f["act"] >= 1, "moment": f["moment"] >= 1,
         "pick": scene in f["scenes"], "practice": f["practice"] >= 1, "read": f["read"] >= 1,
         "plan": f["steps_added"] >= 1,
-        "act3": f["act"] >= 3, "record2": f["records"] >= 2, "wish2": f["wishes"] >= 2, "habit2": f["habits"] >= 2,
+        "act3": f["today_done"] >= 3 or f["act"] >= 3, "record2": f["records"] >= 2,
+        "today0": f["today_total"] >= 1, "plan": f["tomorrow"] >= 1,
+        "allday": f["today_total"] >= 1 and f["today_done"] >= f["today_total"],
     }.get(tid, False)
 
 
 def _eligible(st) -> set:
     """这个人现在用得上哪些任务：没有习惯就不出「两个习惯」，学堂都读完了就不出「读一篇」……"""
+    from .util import day_key
+    tc = _today_cards(st, day_key())
+    pool = st.c.execute("SELECT COUNT(*) FROM step WHERE status='todo' AND (scheduled_day='' OR start_at='')").fetchone()[0]
     wishes = [r[0] for r in st.c.execute("SELECT id FROM wish WHERE archived=0")]
     habits = st.c.execute("SELECT COUNT(*) FROM habit WHERE archived=0 AND wish_id IN (SELECT id FROM wish WHERE archived=0)").fetchone()[0]
-    first = wishes[0] if wishes else ""
-    few = any(st.c.execute("SELECT COUNT(*) FROM step WHERE status='todo' AND (wish_id=? OR (?=? AND (wish_id='' OR wish_id IS NULL)))",
-                           (w, w, first)).fetchone()[0] <= 1 for w in wishes)
-    from . import academy
+    from . import academy, loop
+
+    live = loop.active_steps(st)
+    few = any(sum(c["wish_id"] == w for c in live) <= 1 for w in wishes)
     unread = len({a["id"] for a in academy.catalog()} - st.read_ids())
-    have = {"wish": bool(wishes), "wishes2": len(wishes) >= 2, "habits2": habits >= 2, "few_steps": few,
-            "unread": unread > 0}
-    return {k for k, v in DAILY.items() if not v.get("needs") or have.get(v["needs"])}
+    have = {"today_empty": tc["today_total"] == 0, "today2": tc["today_total"] >= 2, "today3": tc["today_total"] >= 3,
+            "pool": pool > 0, "unread": unread > 0}
+    ok = {k for k, v in DAILY.items() if not v.get("needs") or have.get(v["needs"])}
+    if tc["today_total"] == 0:
+        ok.discard("act")     # 今天还没排卡：先「给今天排 1 张」
+    return ok
 
 
 def _pick(st, day: str) -> dict:
@@ -250,7 +267,13 @@ def _daily(st, day: str) -> tuple[list[dict], dict, dict]:
         t = {**DAILY[tid], "id": tid}
         if tid == "pick":
             t["label"] = f"做今天推荐的练习：{SCENES[pick['scene']]['title']}"
+        if tid == "allday" and f["today_total"]:
+            t["label"] = f"完成今天日程表上的全部 {f['today_total']} 张卡"
+            t["prog"] = [f["today_done"], f["today_total"]]
         done = _done(tid, f, pick["scene"])
+        if tid == "pick" and not done and f"daily:{day}:pick" in paid:
+            # 当天做过的推荐若已下架，奖励账本仍是完成凭据。
+            done, t["label"] = True, "已完成今天推荐的练习"
         tasks.append({**t, "done": done, "rest": bool(t.get("act")) and resting and not done, "paid": f"daily:{day}:{tid}" in paid})
     bonus = {**DAILY_BONUS, "done": all(t["done"] or t["rest"] for t in tasks), "paid": f"daily:{day}:all" in paid}
     return tasks, bonus, pick
@@ -379,7 +402,7 @@ def rules() -> dict:
         "xp": [{"label": v["label"], "hint": v["hint"], "each": v["amount"], "cap": v["cap"]} for v in SOURCES.values()],
         "xp_cap": DAILY_CAP,
         "coins": [{"label": label, "each": each, "cap": COIN_CAP[kind]} for label, (kind, each) in
-                  (("完成小步", COIN_EVENTS["step"]), ("习惯打卡", COIN_EVENTS["habit"]), ("到达里程碑", COIN_EVENTS["ms"]),
+                  (("做完一张日程卡", COIN_EVENTS["step"]), ("到达里程碑", COIN_EVENTS["ms"]),
                    ("瞬间", COIN_EVENTS["moment"]), ("做完练习", COIN_EVENTS["scene"]))],
         "first_gift": FIRST_GIFT,
         "daily_max": rules_max(),
@@ -435,16 +458,16 @@ def state(st, consume: bool = True) -> dict:
 def rules_text() -> str:
     from . import town
     pool = "、".join(v["label"] for k, v in DAILY.items() if v["slot"] != "core")
-    return ("经验：完成一小步、习惯打卡或到达里程碑 +10（行动），留下一个瞬间 +6，"
+    return ("经验：做完一张日程卡或到达里程碑 +10（行动），留下一个瞬间 +6，"
             "完成一次显化练习 +12，每天第一次来聊 +8（陪伴）。四类每类每天最多 30，真实的事每天最多 120；同一件事不重复计分。"
             f"等级只升不降：从 Lv n 升到 n+1 要 {LEVEL_BASE} + {LEVEL_STEP}×(n-1) 经验，最多 {LEVEL_CAP}（每天拿满大约三天一级）；老用户以前到过的等级保底。"
-            "金币：完成小步 +10、习惯打卡 +8、到达里程碑 +30、瞬间 +5、做完练习 +10，每类每天有上限；"
+            "金币：做完一张日程卡 +10、到达里程碑 +30、瞬间 +5、做完练习 +10，每类每天有上限；"
             f"和你聊天只加经验、不加金币。第一次做成一件真实的事送 {FIRST_GIFT} 金币，正好够盖第一栋小木屋。"
-            "每日任务每天 0 点换一批，一共四件：固定一件「完成 1 个小步或打一次卡」（+5 经验 +10 金币），另外三件按天轮换"
-            f"（{pool}），每件 +5～10 经验、+8～18 金币，四件都做到再 +{DAILY_BONUS['xp']} 经验 +{DAILY_BONUS['coins']} 金币，"
+            "每日任务每天 0 点换一批，一共四件：固定一件「完成今天日程里的 1 张卡」（今天还没排卡时是「给今天排 1 张日程卡」，+5 经验 +10 金币），另外三件按天轮换"
+            f"（{pool}），每件 +5～12 经验、+8～20 金币，四件都做到再 +{DAILY_BONUS['xp']} 经验 +{DAILY_BONUS['coins']} 金币，"
             f"一天最多 +{rules_max()['xp']} 经验、+{rules_max()['coins']} 金币。做了就自动完成、自动发；偷懒日里行动类先暂停，不挡全勤。"
             "点子页的「今日推荐」是每天推荐的一个练习：做任何练习都是 +12 经验 +10 金币，赶上每日任务里有它就再多一份。"
-            "每日任务和愿望里的小步是两回事：小步不会过期，也不会被刷新；安排到某天只是提醒，过了那天也不算逾期。"
+            "每日任务和日程卡是两回事：日程卡不会被每日任务刷新；排在过去没做的卡会回到待安排，不算逾期。"
             "我的小镇：等级解锁新的建筑和更大的土地，金币用来买；建筑不会坏、不会因为中断消失，可以挪位置、收进仓库，都不花钱。"
             "到达里程碑会送一块刻着它名字的纪念碑。" + town.unlock_text()
             + "以前的宠物小芽和徽章已经下架，原来的经验一分没少，变成了小镇的等级；老用户过去的经验还按一半换成了金币。"

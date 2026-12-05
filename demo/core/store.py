@@ -56,9 +56,10 @@ DEFAULT_PROFILE = {
     "finds": [],            # 小光的发现：小光翻笔记本时注意到的事 [{id, text, evidence[], at}]（core/finds.py）
     "finds_at": "",         # 上一次试着写「小光的发现」的时间：隔几天才写一次（以前没列在这里，set_profile 存不进去，结果每晚都写）
     "insight_fb": {},       # 小光的发现：TA 点的「像我」yes /「不太像」no，按发现 id
-    "flow_end": {},         # 「显化你的愿望」「调整现有计划」答完那一下算好的结尾（小纸条和显化卡 / 调整方案），保存时照着它存，不再调模型（core/flows.py）
     "topic": {},            # 正在聊的点子话题 {id, at}：30 分钟没再聊就算结束（core/topics.py）
     "last_digest_day": "", "current_wish": "", "cheer": {},
+    # v4 成长闭环（core/loop.py）：北极星、时间与精力、这周的重点、每周回顾
+    "north_star": {}, "loop_prefs": {}, "loop_focus": "", "loop_reviews": {}, "loop_intro": {}, "loop_focus_week": "",
     "last_proactive_kind": "",   # 上一条主动消息聊的是哪种（chat / plan / feature / cheer），下一条换一种
     "xp": 0, "last_chat_at": "", "last_proactive_at": "", "created_at": "",
     # 我的小镇（town.py）：名字、数据版本、已经庆祝过的等级、第一次进小镇时的欢迎（new / migrated）
@@ -88,7 +89,8 @@ class Store:
         self.c = sqlite3.connect(self.dir / "mind.db", check_same_thread=False, isolation_level=None, timeout=10)
         self.c.row_factory = sqlite3.Row
         self.c.execute("PRAGMA journal_mode=WAL")
-        self._schema()
+        with self.lock:
+            self._schema()
         metrics.push_user(uid)  # 这个线程接下来的模型调用记到这个人头上
 
     def close(self):
@@ -195,6 +197,15 @@ class Store:
             self.c.execute("ALTER TABLE step ADD COLUMN scheduled_day TEXT DEFAULT ''")
         if "rest_from" not in cols:   # 偷懒日从哪天挪过来的：取消偷懒时只把这些挪回去
             self.c.execute("ALTER TABLE step ADD COLUMN rest_from TEXT DEFAULT ''")
+        # v4 成长闭环（core/loop.py）：一件小步 = 时间表上的一张日程卡
+        for col, kind in (("start_at", "TEXT DEFAULT ''"),       # 几点开始（HH:MM）；空 = 那天随时
+                          ("minutes", "INTEGER DEFAULT 0"),      # 大概多久
+                          ("milestone_id", "TEXT DEFAULT ''"),   # 为哪个里程碑
+                          ("habit_id", "TEXT DEFAULT ''"),       # 从哪个习惯来的（每周 N 张）
+                          ("week", "TEXT DEFAULT ''"),           # 习惯卡属于哪一周（周一）
+                          ("completion_day", "TEXT DEFAULT ''"), ("starter", "TEXT DEFAULT ''")):       # 启动小步：只是提示，不打勾
+            if col not in cols:
+                self.c.execute(f"ALTER TABLE step ADD COLUMN {col} {kind}")
         wcols = {r["name"] for r in self.c.execute("PRAGMA table_info(wish)")}
         if "target_day" not in wcols:
             self.c.execute("ALTER TABLE wish ADD COLUMN target_day TEXT DEFAULT ''")
@@ -216,6 +227,19 @@ class Store:
         mocols = {r["name"] for r in self.c.execute("PRAGMA table_info(moment)")}
         if "photo" not in mocols:   # 瞬间的照片（core/photos.py 的 id）；空 = 没有照片
             self.c.execute("ALTER TABLE moment ADD COLUMN photo TEXT DEFAULT ''")
+        mscols = {r["name"] for r in self.c.execute("PRAGMA table_info(milestone)")}
+        if "evidence" not in mscols:
+            self.c.execute("ALTER TABLE milestone ADD COLUMN evidence TEXT NOT NULL DEFAULT ''")
+        if "position" not in mscols:
+            self.c.execute("ALTER TABLE milestone ADD COLUMN position INTEGER")
+        if "done_at" not in {r["name"] for r in self.c.execute("PRAGMA table_info(scene_run)")}:
+            with self.tx():
+                self.c.execute("ALTER TABLE scene_run ADD COLUMN done_at TEXT")
+                self.c.execute("UPDATE scene_run SET done_at=COALESCE((SELECT x.created_at FROM xp x WHERE "
+                               "x.source='practice' AND x.ref='scene:'||scene_run.id LIMIT 1), created_at) WHERE status='done'")
+                self.c.execute("UPDATE scene_run SET status='abandoned',answers='[]' WHERE scene IN "
+                               "('seven_steps_lite','relearn') AND status='active'")
+                self.c.execute("DELETE FROM profile WHERE k='flow_end'")
         self._goodnews_gone()
         self._review_gone()
         tcols = {r["name"] for r in self.c.execute("PRAGMA table_info(town_item)")}
@@ -262,8 +286,8 @@ class Store:
     def add_memory(self, text: str, kind: str = "insight", source: str = "chat", status: str = "active", cat: str = "") -> dict:
         text = clip(text, 240)
         mid = new_id("m")
-        t = iso()
-        with self.lock:
+        t = now().isoformat(timespec="microseconds")
+        with self.tx():
             self.c.execute("INSERT INTO memory(id, kind, text, source, status, created_at, updated_at) VALUES(?,?,?,?,?,?,?)",
                            (mid, kind, text, source, status, t, t))
             self.c.execute("INSERT INTO memory_fts(id, tok) VALUES(?,?)", (mid, fts_doc(text + " " + kind)))
@@ -272,7 +296,7 @@ class Store:
         return self.get_memory(mid)
 
     def set_cat(self, mid: str, cat: str) -> None:
-        with self.lock:
+        with self.tx():
             self.c.execute("UPDATE memory SET cat=? WHERE id=?", (cat, mid))
 
     def get_memory(self, mid: str) -> dict | None:
@@ -284,7 +308,7 @@ class Store:
         m = self.get_memory(mid)
         if not m:
             return None
-        with self.lock:
+        with self.tx():
             if text is not None and text != m["text"]:
                 text = clip(text, 240)
                 self.c.execute("UPDATE memory SET text=?, updated_at=? WHERE id=?", (text, iso(), mid))
@@ -299,7 +323,7 @@ class Store:
 
     def delete_memory(self, mid: str, reason: str = "forget", evidence: str = "") -> bool:
         m = self.get_memory(mid)
-        with self.lock:
+        with self.tx():
             n = self.c.execute("DELETE FROM memory WHERE id=?", (mid,)).rowcount
             self.c.execute("DELETE FROM memory_fts WHERE id=?", (mid,))
             if n and m:
@@ -310,7 +334,7 @@ class Store:
         """Every change to a memory keeps its before/after and why — the
         「变更依据」 that lets a user see how 小光 came to believe something."""
         self.c.execute("INSERT INTO memory_rev(id, memory_id, old_text, new_text, reason, evidence, at) VALUES(?,?,?,?,?,?,?)",
-                       (new_id("v"), mid, old, new, reason, clip(evidence or "", 200), iso()))
+                       (new_id("v"), mid, old, new, reason, clip(evidence or "", 200), now().isoformat(timespec="microseconds")))
 
     def revisions(self, limit: int = 40) -> list[dict]:
         return [dict(r) for r in self.c.execute("SELECT * FROM memory_rev ORDER BY at DESC, rowid DESC LIMIT ?", (limit,))]
@@ -327,6 +351,9 @@ class Store:
 
     # ---- daily digests -------------------------------------------------------
     def digests(self, limit: int = 14) -> list[dict]:
+        from . import memory
+
+        gone = memory.forgotten(self)
         out = []
         for r in self.c.execute("SELECT * FROM digest ORDER BY day DESC LIMIT ?", (limit,)):
             d = dict(r)
@@ -334,6 +361,10 @@ class Store:
             d["stats"] = loads(d["stats"], {})
             d["ops"] = loads(d["ops"], [])
             d["page"] = loads(d.get("page") or "", {}) or {}
+            at = d["day"]
+            d = memory.redact_fields(d, at, gone, "summary", "highlights")
+            d["page"] = memory.redact_fields(d["page"], at, gone, "title", "body", "quote")
+            d["ops"] = [o for item in d["ops"] if (o := memory.redact_fields(item, at, gone, "text", "old")).get("text")]
             out.append(d)
         return out
 
@@ -345,13 +376,23 @@ class Store:
                                                        1 if by_model else 0, iso(), dumps(page) if page else ""))
 
     # ---- 小光的笔记本：一周一页（core/weekly.py）--------------------------------
+    def _week_page(self, r, gone: list[dict]) -> dict:
+        from . import memory
+
+        page = memory.redact_fields(loads(r["page"], {}) or {}, r["week"], gone, "title", "body", "quotes", "bits")
+        return {"week": r["week"], "page": page, "final": bool(r["final"]), "at": r["created_at"]}
+
     def week_pages(self, limit: int = 16) -> list[dict]:
-        return [{"week": r["week"], "page": loads(r["page"], {}) or {}, "final": bool(r["final"]), "at": r["created_at"]}
-                for r in self.c.execute("SELECT * FROM week_page ORDER BY week DESC LIMIT ?", (limit,))]
+        from . import memory
+
+        gone = memory.forgotten(self)
+        return [self._week_page(r, gone) for r in self.c.execute("SELECT * FROM week_page ORDER BY week DESC LIMIT ?", (limit,))]
 
     def week_page(self, week: str) -> dict | None:
+        from . import memory
+
         r = self.c.execute("SELECT * FROM week_page WHERE week=?", (week,)).fetchone()
-        return {"week": r["week"], "page": loads(r["page"], {}) or {}, "final": bool(r["final"]), "at": r["created_at"]} if r else None
+        return self._week_page(r, memory.forgotten(self)) if r else None
 
     def save_week(self, week: str, page: dict, final: bool = True) -> None:
         with self.lock:
@@ -476,25 +517,34 @@ class Store:
 
     def complete_step(self, sid: str | None = None, title: str | None = None) -> dict | None:
         """Mark a todo step done by id, or by fuzzy title match (the model often only knows the title)."""
+        from . import loop
+
         hit = self.find_todo_step(sid, title)
-        return self.set_step(hit["id"], "done") if hit else None
+        return loop.done(self, hit["id"]) if hit else None
 
     def find_todo_step(self, sid: str | None = None, title: str | None = None) -> dict | None:
+        from .loop import active_steps
+        from .util import tokens
+
+        todo = active_steps(self)
         if sid:
-            got = self.step(sid)
-            if got and got["status"] == "todo":
-                return got
-        todo = [x for x in self.steps(400) if x["status"] == "todo"]
-        hit = None
-        if not hit and title:
-            t = title.strip()
-            hit = next((x for x in todo if t and (t in x["title"] or x["title"] in t)), None)
-            if not hit:
-                from .util import tokens
-                want = set(tokens(t))
-                scored = sorted(((len(want & set(tokens(x["title"]))), x) for x in todo), key=lambda z: -z[0])
-                hit = scored[0][1] if scored and scored[0][0] >= 2 else None
-        return hit
+            return next((x for x in todo if x["id"] == sid), None)
+        t = (title or "").strip()
+        if not t:
+            return None
+        today = day_key()
+        todo = [x for x in todo if (x["scheduled_day"] or "") <= today and (x["week"] or "") <= today]
+        todo.sort(key=lambda x: (x["scheduled_day"] != today, not x["scheduled_day"], x["start_at"] or ""))
+        exact = next((x for x in todo if x["title"] == t), None)
+        if exact:
+            return exact
+        hit = next((x for x in todo if t in x["title"] or x["title"] in t), None)
+        if hit:
+            return hit
+        want = set(tokens(t))
+        score, candidate = max(((len(want & set(tokens(x["title"]))), x) for x in todo),
+                               key=lambda item: item[0], default=(0, None))
+        return candidate if score >= 2 else None
 
     # ---- records（现在只剩偷懒日 rest；好消息 2026-11 下线，换成了瞬间）---------
     def add_record(self, type_: str, text: str, day: str | None = None) -> dict:
@@ -561,7 +611,9 @@ class Store:
 
     def scene_update(self, rid: str, step: int, answers: list, status: str = "active") -> None:
         with self.lock:
-            self.c.execute("UPDATE scene_run SET step=?, answers=?, status=? WHERE id=?", (step, dumps(answers), status, rid))
+            self.c.execute("UPDATE scene_run SET step=?, answers=?, status=?, "
+                           "done_at=CASE WHEN ?='done' THEN COALESCE(done_at,?) ELSE done_at END WHERE id=?",
+                           (step, dumps(answers), status, status, iso(), rid))
 
     def scenes_done(self) -> list[dict]:
         return [dict(r) for r in self.c.execute("SELECT scene, created_at FROM scene_run WHERE status='done'")]

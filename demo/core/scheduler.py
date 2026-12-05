@@ -14,7 +14,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from . import auth, digest, finds, journey, llm, nudges, proactive, tasks, webpush, weekly
+from . import auth, digest, finds, journey, llm, nudges, proactive, tasks, webpush, weekly, loop
 from .store import Store, UID_RE
 from .util import DATA, clip, day_key, hours_since, iso, now
 from .voice import STYLE
@@ -83,7 +83,6 @@ CUE_TEXT = {
 
 def pick_cue(store: Store) -> dict:
     """What to talk about, in priority order: the plan first (things due / falling behind), then the old cues."""
-    p = store.profile()
     recs = store.records(5)
     if recs and recs[0]["type"] == "rest" and recs[0]["day"] != day_key():
         return {"cue": "after_rest", "text": "昨天好好歇了一天，小镇也安安静静地等着你。今天想从哪件小事开始？"}
@@ -91,11 +90,12 @@ def pick_cue(store: Store) -> dict:
         if it["kind"] in CUE_TEXT and (it["prio"] >= 2 or it["kind"] in ("old_step", "no_path")):
             name = it["text"].split("「", 1)[1].split("」", 1)[0] if "「" in it["text"] else ""
             return {"cue": it["kind"], "text": CUE_TEXT[it["kind"]].format(t=clip(name, 18)), "fact": it["text"]}
-    todo = journey.todo_by_plan(store.steps(400))   # 今天安排的排第一
+    todo = journey.todo_by_plan(loop.active_steps(store))   # 今天安排的排第一
     if todo:
         return {"cue": "step", "text": f"「{clip(todo[0]['title'], 18)}」还在等你。今天只做开头五分钟，也算。"}
-    if p.get("intent_primary"):
-        return {"cue": "intent", "text": f"还在靠近「{clip(p['intent_primary'], 18)}」吗？今天只要动一小步就够。"}
+    w = journey.current(store)
+    if w:
+        return {"cue": "intent", "text": f"想聊聊「{clip(w['title'], 18)}」最近的进展吗？"}
     return {"cue": "checkin", "text": "今天过得怎么样？有一件小好事也可以告诉我。"}
 
 
@@ -106,7 +106,7 @@ def deliver(store: Store, force: bool = False) -> dict:
     ok, why = should_reach_out(p, waiting_unseen(store, p))
     if not ok and not force:
         return {"sent": False, "reason": why}
-    pick = proactive.choose(store) or {"kind": "chat", "material": [f"TA 想靠近：{p.get('intent_primary') or '还没说'}"], "feature": None}
+    pick = proactive.choose(store) or {"kind": "chat", "material": loop.plan_context(store), "feature": None}
     msg = proactive.compose(store, pick)
     item = store.add_inbox(msg["text"], msg["kind"])
     store.add_msg("assistant", msg["text"], {"proactive": True, "cue": msg["kind"], "inbox_id": item["id"], "acts": msg["acts"]})

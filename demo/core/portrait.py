@@ -59,12 +59,14 @@ def _src(s: str) -> str:
 
 def about(st) -> list[dict]:
     """六个大类，每类里是这个人全部的 active 记忆（新的在前），加上设置里的边界和陪伴偏好（只读，去设置改）。"""
+    from . import memory
+
     p = st.profile()
     revs: dict[str, str] = {}
     for r in st.c.execute("SELECT memory_id, old_text, reason FROM memory_rev WHERE new_text != '' ORDER BY at"):
         revs.setdefault(r["memory_id"], r["old_text"])       # 最早的说法
     groups = {c: [] for c in CAT_IDS}
-    for m in st.memories(statuses=("active",), limit=400):
+    for m in memory.context_entries(st, st.memories(statuses=("active",), limit=400), historical_intent=True):
         groups[cat_of(m)].append({"id": m["id"], "text": m["text"], "src": _src(m["source"]),
                                   "day": (m["updated_at"] or m["created_at"] or "")[:10], "was": revs.get(m["id"], "")})
     for b in [x for x in (p.get("boundaries") or []) if x and x != "无"]:
@@ -79,9 +81,14 @@ def portrait(st) -> dict:
     p = st.profile()
     pt = p.get("portrait") or {}
     days = st.counts().get("days", 1)
-    if pt.get("text") and (pt.get("by") == "user" or days >= 7):
-        return {"text": pt["text"], "by": pt.get("by") or "digest", "days": days}
-    intent = (p.get("intent_primary") or "").strip()
+    from . import memory
+
+    text = memory.without_forgotten(pt.get("text"), pt.get("updated_at"), memory.forgotten(st))
+    if text and (pt.get("by") == "user" or days >= 7):
+        return {"text": text, "by": pt.get("by") or "digest", "days": days}
+    from . import journey, loop
+
+    intent = loop.north_star(st).get("text") or "、".join(w["title"] for w in journey.wishes(st))
     head = f"我们才认识 {days} 天。" if days < 7 else f"我们认识 {days} 天了。"
     return {"text": head + (f"你想靠近「{intent}」，" if intent else "") + "别的，我还在慢慢认识你。",
             "by": "early", "days": days}

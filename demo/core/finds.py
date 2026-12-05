@@ -14,7 +14,7 @@ from __future__ import annotations
 import re
 from datetime import timedelta
 
-from . import llm
+from . import llm, memory
 from .util import agent_name, clip, iso, new_id, now, parse_iso
 
 KEEP = 12
@@ -100,15 +100,18 @@ def page_clean(page, corpus: str) -> dict | None:
 
 # ---- 发现 --------------------------------------------------------------------
 
-def view(st) -> list[dict]:
+def view(st, include_disliked: bool = False) -> list[dict]:
     """给页面用：TA 没说「不太像」的，新的在前。"""
     p = st.profile()
     fb = p.get("insight_fb") or {}
     out = []
+    gone = memory.forgotten(st)
     for f in p.get("finds") or []:
-        if not isinstance(f, dict) or fb.get(f.get("id")) == "no":
+        if not isinstance(f, dict) or (not include_disliked and fb.get(f.get("id")) == "no"):
             continue
-        out.append({**f, "fb": fb.get(f.get("id"), "")})
+        clean = memory.redact_fields(f, f.get("at"), gone, "text", "evidence")
+        if clean["text"] == f["text"] and clean.get("evidence") == f.get("evidence"):
+            out.append({**clean, "fb": fb.get(f.get("id"), "")})
     return out
 
 
@@ -118,11 +121,13 @@ def liked(st) -> list[str]:
 
 
 def _user_corpus(st, since: str) -> tuple[list[str], str]:
-    lines = [r[0] for r in st.c.execute("SELECT content FROM msg WHERE role='user' AND created_at>=? ORDER BY created_at",
-                                        (since,)) if r[0] and len(r[0]) <= 1200]
+    gone = memory.forgotten(st)
+    lines = [text for r in st.c.execute("SELECT content,created_at FROM msg WHERE role='user' AND created_at>=? ORDER BY created_at",
+                                       (since,)) if len(r["content"] or "") <= 1200
+             and (text := memory.without_forgotten(r["content"], r["created_at"], gone))]
     extra = [r[0] for r in st.c.execute("SELECT text FROM record WHERE created_at>=? AND type!='meme'", (since,))]
     extra += [r[0] for r in st.c.execute("SELECT text || ' ' || COALESCE(feeling,'') FROM moment WHERE day>=?", (since[:10],))]
-    extra += [r[0] for r in st.c.execute("SELECT text FROM memory WHERE status='active'")]
+    extra += [m["text"] for m in memory.context_entries(st, st.memories(status="active"))]
     return lines, "\n".join(lines + [e or "" for e in extra])
 
 
@@ -146,7 +151,7 @@ def material(st) -> tuple[str, str, int]:
     nb = (p.get("notebook") or {}).get("text") or ""
     if nb:
         out += ["", "## 笔记本里的近况", nb]
-    mems = [m["text"] for m in st.memories(statuses=("active",), limit=60)]
+    mems = [m["text"] for m in memory.context_entries(st, st.memories(statuses=("active",), limit=60))]
     if mems:
         out += ["", "## 记得的事"] + [f"- {t}" for t in mems]
     pages = []
@@ -168,6 +173,8 @@ def material(st) -> tuple[str, str, int]:
         out += ["", "## TA 在成长轨迹上写的瞬间"] + [f"- {_md(m['day'])} {m['text']}" + (f"（{m['feeling']}）" if m["feeling"] else "") for m in moms]
     rows = [dict(r) for r in st.c.execute("SELECT content, created_at FROM msg WHERE role='user' AND created_at>=? "
                                            "ORDER BY created_at DESC LIMIT 80", (since,))]
+    gone = memory.forgotten(st)
+    rows = [item for r in rows if (item := memory.redact_fields(r, r["created_at"], gone, "content"))["content"]]
     said = [f"- {_md(r['created_at'])} {r['created_at'][11:16]} {clip(r['content'], 80)}" for r in reversed(rows) if len(r["content"]) <= 1200]
     if said:
         out += ["", "## TA 在聊天里说的话（节选）"] + said
@@ -177,9 +184,9 @@ def material(st) -> tuple[str, str, int]:
             stats.append(f"- {f['a']}（{f['src']}）" + ("；" + "；".join(f.get("evidence") or []) if f.get("evidence") else ""))
     if stats:
         out += ["", "## 算出来的小规律（可以用，但要说成人话，别说「统计」）"] + stats
-    old = [f["text"] for f in p.get("finds") or [] if isinstance(f, dict)]
-    fb = p.get("insight_fb") or {}
-    no = [f["text"] for f in p.get("finds") or [] if isinstance(f, dict) and fb.get(f.get("id")) == "no"]
+    prior = view(st, include_disliked=True)
+    old = [f["text"] for f in prior]
+    no = [f["text"] for f in prior if f["fb"] == "no"]
     out += ["", "## 已经写过的（不要重复）"] + ([f"- {t}" for t in old] or ["（还没有）"])
     if no:
         out += ["", "## TA 说不像的（不要再往这个方向写）"] + [f"- {t}" for t in no]

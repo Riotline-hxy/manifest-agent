@@ -60,7 +60,9 @@ export const api = {
   sceneDiscard: (run_id) => post("/api/scene/discard", { run_id }),
   kickHome: () => get("/api/kick"),
   kick: (action, body = {}) => post("/api/kick", { action, ...body }),
-  flow: (action, body = {}) => post("/api/flow", { action, ...body }),     // 显化你的愿望 / 调整现有计划（core/flows.py）
+  flow: (action, body = {}) => post("/api/flow", { action, ...body }),     // 两难怎么选 / 这句话怎么说（core/flows.py）
+  loop: (action, body = {}) => post("/api/loop", { action, ...body }),          // v4 成长闭环：行动卡、时间表、周回顾（core/loop.py）
+  loopflow: (action, body = {}) => post("/api/loopflow", { action, ...body }),  // 建档 / 重新规划的对话（core/loop_flow.py）
   sceneCancel: () => post("/api/scene/cancel"),
   growth: () => get("/api/growth"),
   town: (action, payload = {}) => post("/api/town", { action, ...payload }),

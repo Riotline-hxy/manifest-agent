@@ -62,6 +62,15 @@ def seed_showcase(st) -> dict:
         "traits": ["行动派", "想得多"], "mbti_hint": "", "boundaries": ["别鸡血催促"],
         "care_style": "analyze", "chat_style": "帮你想想具体可以怎么做", "energy_time": "晚上",
         "onboarded": True, "proactive": "normal", "persona": "gentle", "town_name": "晚风镇",
+        "north_star": {"text": "睡得够、身体轻，有余力带家人去看看世界", "why": "想把日子过回自己手里，不再靠咖啡撑一整天", "at": at(0, 21),
+                       "facets": [{"area": "body", "text": "十二点前睡着，早上醒来身体是轻的"},
+                                  {"area": "relation", "text": "春天带妈妈去一趟大理，路上不赶"},
+                                  {"area": "grow", "text": "下班后抱起吉他，能完整弹唱一首歌"},
+                                  {"area": "life", "text": "每个月存下一笔，花钱心里有数"}],
+                       "now": "常熬到一两点，白天靠咖啡，周末才想起运动",
+                       "limits": ["加班多", "晚上容易刷手机"],
+                       "wheel": {"body": 2, "work": 3, "mind": 3, "relation": 4, "grow": 2, "life": 3}},
+        "loop_prefs": {"slots": ["evening", "night"], "minutes_week": 300}, "loop_focus": "先把睡眠找回来，跑步不断",
         "created_at": at(0, 21), "last_chat_at": at(SPAN - 1, 22), "last_proactive_at": at(SPAN - 1, 12),
     })
 

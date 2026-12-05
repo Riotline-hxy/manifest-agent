@@ -8,11 +8,11 @@ import { openKick } from "../kick.js";
 import { openTune } from "../tune.js";
 
 const META = {
-  seven_steps_lite: ["star", "var(--c-orange)"], relearn: ["sprout", "var(--c-violet)"],
+  choice: ["star", "var(--c-orange)"], wording: ["sprout", "var(--c-violet)"],
   kickstart: ["footsteps", "var(--c-mint)"], meditation: ["wind", "var(--c-sky)"], gratitude: ["heart", "var(--c-pink)"],
   topic_blank_day: ["sun", "var(--c-lemon)"], topic_manual: ["book", "var(--c-sky)"], topic_parallel: ["sparkles", "var(--c-violet)"],
 };
-const GROUPS = [["愿望", "一个让愿望更清楚，一个让计划贴着你走"], ["日常", "几分钟就能做完"], ["话题", "不知道聊什么，点一个"]];
+const GROUPS = [["生活练习", "拿眼前的一件事来试"], ["日常", "几分钟就能做完"], ["话题", "不知道聊什么，点一个"]];
 
 export function renderIdeas(root) {
   const ideas = state.data.ideas || [];
@@ -33,7 +33,7 @@ export function renderIdeas(root) {
           <h2>${esc(pick.title)}</h2>
           <p>${esc(pick.desc)}</p>
           <div class="ft-meta"><span class="pill">${icon("clock")}约 ${pick.minutes} 分钟</span>
-            <span class="pill">${counts[pick.scene] ? `做过 ${counts[pick.scene]} 次` : "还没试过"}</span><span class="pill acc">完成 +12 经验 · +10 金币</span>${task && !task.done ? `<span class="pill good">今天的每日任务再 +${task.xp} 经验 · +${task.coins} 金币</span>` : ""}</div>
+            <span class="pill">${counts[pick.scene] ? `做过 ${counts[pick.scene]} 次` : "还没试过"}</span><span class="pill acc">每次最多 12 经验 · 10 金币</span>${task && !task.done ? `<span class="pill good">今天的每日任务再 +${task.xp} 经验 · +${task.coins} 金币</span>` : ""}</div>
           <button class="btn btn-main btn-lg" data-idea="${esc(pick.id)}">${esc(pick.cta || "开始")} ${icon("arrow")}</button>
         </div>
         <div class="ft-side"><div class="speech ft-say">今天想试试这个吗？</div><div class="ft-ball"></div></div>

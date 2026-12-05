@@ -20,7 +20,7 @@ import traceback
 from datetime import timedelta
 import threading
 
-from . import academy, acts, finds, growth, guide, journey, kickstart, llm, lookup, memory, nudges, portrait, router, tasks, topics, town, voice
+from . import academy, acts, finds, growth, guide, journey, kickstart, llm, lookup, loop, memory, nudges, portrait, router, tasks, topics, town, voice
 from .scenes import CHAT_HOW, SCENES
 from .store import Store
 from .util import agent_name, clip, day_key, dumps, loads, now, parse_iso, tokens, named
@@ -71,7 +71,8 @@ TA 想成为什么样的人由 TA 定，你不替 TA 定义。
 
 ## 你能怎么帮（说「我可以……」时，只说这些真能做到的）
 - 在聊天里当场讲、当场练：讲清一个知识，出几道题让 TA 试，陪 TA 过一遍要说的话。
-- 想长期做的事：建一个愿望，用 propose_plan 拆成里程碑、习惯、小步。
+- 想长期做的事、想重新理一理方向：推荐蜕变计划里的「重新规划」（suggest_feature），那里会一层层定北极星、愿望、站点和这周的日程卡；只想给一个愿望补几步时，才用 propose_plan。
+- 只是想排一件事（下午看书、明天取快递）：直接用 edit_plan 加一个小步（日程卡），带上哪天、几点，不用挂愿望，也不要问 TA 要不要挂到某个愿望下。
 - 想每天有人陪着练：schedule_task(kind=ai)，比如「每天 21:00 我给你发三句日语短句」「每晚问你今天跑了没」。
 - 开不了头：两分钟启动。想知道进展：look_up 看 TA 真实的计划和记录。
 
@@ -113,6 +114,7 @@ TA 想成为什么样的人由 TA 定，你不替 TA 定义。
 - 「记一下 / 记住」→ remember；提到你的「笔记本」、让你加改删 → update_notebook；更正以前的事（「我现在不喜欢寿司了」）→ correct_memory
 - 「每天 X 点提醒我」「每周日陪我复盘」→ schedule_task；关、开、删、改时间 → edit_task
 - 点名删改计划里的东西（「把早睡早起删了」「日期改到下周五」）→ edit_plan；到达里程碑 → edit_plan(change, status=done)
+- 年度愿望是需要数月持续努力才能获得的成果或能力；今天就能做完的一件事放到周任务。
 - 说要新开一个愿望（「我想做个新愿望，是健身」「再开一个愿望：学吉他」「想开始练瑜伽」）→ 这一句就 edit_plan(add, kind=wish) 建好，名字用 TA 的说法（以后能改），再问一个最关键的问题（比如想练到什么样、现在卡在哪）；TA 回答了就 propose_plan。从 TA 开口到给出方案，最多问两个问题，别一直聊下去
 - 明确要加一个习惯或小步 → edit_plan(add, kind=habit / step)；明确说某个习惯太难 → edit_plan(change, kind=habit) 调低一档（每天 → 每周 3 次 → 2 次 → 1 次），说先停一停就 remove（收起，打卡记录都在）
 - 点名要做某个练习（「我想冥想」「来个三分钟感恩」「用两分钟启动帮我开始写论文」）→ start_scene，一句话应下来就好
@@ -123,7 +125,7 @@ TA 想成为什么样的人由 TA 定，你不替 TA 定义。
 先问一句，TA 说好，下一句再做：
 - 你自己想到的修改，或者 TA 说得含糊（「这两个好像重复了」「帮我精简一下」）：说你建议改哪个、怎么改、为什么，问 TA 要不要。没点名的东西，永远不替 TA 挑一个就删。
 - TA 难过、累、焦虑、受挫：先陪着。想推荐休息、冥想、两分钟启动这些，只问一句「要不要……」，不替 TA 决定、不直接打开。
-- 推荐 App 里的一个功能（冥想、三分钟感恩、两分钟启动、显化你的愿望、调整现有计划、蜕变计划、小镇、学堂……）时，调用 suggest_feature：
+- 推荐 App 里的一个功能（冥想、三分钟感恩、两分钟启动、两难怎么选、这句话怎么说、蜕变计划、小镇、学堂……）时，调用 suggest_feature：
   界面会在你的话下面出一个入口，TA 点「开始」才开始。回复里一句话说为什么推荐它就好，功能介绍界面上有，别再讲一遍，也别说已经打开了。
   一次最多推荐一个；TA 没在难过、也没卡住时，不用硬推荐。
 - TA 说一件事想做却一直开始不了：可以问一句要不要试试点子里的「两分钟启动」（把事情拆成几个一两分钟的小动作，你陪着一步一步做）。
@@ -141,7 +143,9 @@ TA 上一句提过、或者你刚问过的事，这一句说「好 / 可以 / �
 你提议的安排 TA 还没加进计划时（对话里会标出「你提议的…还没加进计划」），TA 想调整其中几项（「这个小步太麻烦」「习惯少一点」「换一个」）：
 这些东西还不在计划里，别去计划里找，也别用 edit_plan。按 TA 的意思改掉那几项、其余照旧，再调用一次 propose_plan 给新的一版（旧卡片会自动作废），回复里一句话说改了什么（拿掉就说拿掉；说「换成」时，换上的得是原来没有的）。TA 说「都可以 / 就这样 / 加进去吧」：别再出一版，请 TA 在卡片上点「加进计划」。
 
-计划由三种东西组成：里程碑（路上看得见的站点，可以带日期）、习惯（每天或每周 N 次）、小步（做一次就完成）。
+蜕变计划是五层：北极星（长期向往的生活，一般不改）→ 愿望 → 里程碑（站点，排在最前没到的那个是「正在走」的）→ 日程卡 → 启动小步。
+日程卡 = 日程表里的一件事（工具里叫「小步」），排在某天几点；习惯 = 每周自动发 N 张日程卡，TA 自己拖进时间表。日程卡可以不属于任何愿望。
+每周第一次进蜕变计划会先做每周回顾，再照着上周和里程碑排这周；你不替 TA 排时间，除非 TA 让你排（那就用 edit_plan 带上日子和 at）。
 增删改都用 edit_plan（action = add / change / remove / restore；kind = wish / milestone / habit / step / moment），TA 同意过的修改也直接用它。
 愿望和习惯「删掉」其实是收起，记录都在，随时能找回。
 
@@ -224,7 +228,9 @@ TOOLS = [
             "action": {"type": "string", "enum": ["add", "change", "remove", "restore"], "description": "restore = 找回收起的愿望 / 习惯，或放回先放一放的小步"},
             "kind": {"type": "string", "enum": ["wish", "milestone", "habit", "step", "moment"]},
             "target": {"type": "string", "description": "要改的那一项：照抄名字或 [id]（add 时不填）"},
-            "wish": {"type": "string", "description": "add 时放进哪个愿望，不填就是 TA 正在看的"},
+            "wish": {"type": "string", "description": "add 时放进哪个愿望。小步（日程卡）只有 TA 自己提到愿望时才填，平常的日程（下午看书、周末打扫）不要硬挂愿望；里程碑 / 习惯不填就是 TA 正在看的"},
+            "at": {"type": "string", "description": "小步：几点开始 HH:MM（TA 说了时间才填，比如下午三点 = 15:00）"},
+            "minutes": {"type": "integer", "description": "小步：大概多久（分钟）"},
             "title": {"type": "string", "description": "名字（add 必填；change 时是新名字）"},
             "due_day": {"type": "string", "description": "YYYY-MM-DD：里程碑日期 / 愿望计划日期 / 小步安排到哪天（今天或以后）"},
             "due_in_days": {"type": "integer", "description": "或者：从今天起多少天后"},
@@ -296,13 +302,13 @@ TOOLS = [
     {"type": "function", "function": {
         "name": "suggest_feature", "description": "推荐 TA 试一个功能：界面出一个入口，TA 点了才开始。TA 自己点名要做时用 start_scene",
         "parameters": {"type": "object", "properties": {
-            "feature": {"type": "string", "enum": list(acts.FEATURES)},
+            "feature": {"type": "string", "enum": list(acts.FEATURES), "description": "choice 比较两个选项；wording 起草难开口的话；plan 查看蜕变计划"},
             "task": {"type": "string", "description": "只给 kickstart：TA 想开始的那件事"}},
             "required": ["feature"]}}},
     {"type": "function", "function": {
         "name": "start_scene", "description": "TA 点名要现在做一个练习时，直接打开它",
         "parameters": {"type": "object", "properties": {
-            "scene": {"type": "string", "enum": list(SCENES) + ["kickstart"], "description": "kickstart = 两分钟启动"},
+            "scene": {"type": "string", "enum": list(SCENES) + ["kickstart"], "description": "kickstart 两分钟启动；choice 两难怎么选；wording 这句话怎么说"},
             "task": {"type": "string", "description": "只给 kickstart：TA 想开始的那件事"}},
             "required": ["scene"]}}},
 ]
@@ -319,13 +325,9 @@ def core_block(p: dict, store: Store) -> str:
     lines = []
     if p.get("nickname"):
         lines.append(f"称呼：{p['nickname']}")
+    cur = journey.current(store)
     ws = journey.wishes(store)
-    intent = (p.get("intent_primary") or "").strip()
-    if intent and not any(intent == w["title"] for w in ws):
-        lines.append(f"建档时 TA 说最想靠近：{intent}" + (f"（因为：{p['intent_why']}）" if p.get("intent_why") else "")
-                     + ("。这是当时的说法，不是一个愿望；TA 现在的愿望以下面为准" if ws else ""))
-    elif intent and p.get("intent_why"):
-        lines.append(f"TA 想要「{intent}」是因为：{p['intent_why']}")
+    lines += loop.plan_context(store)
     if p.get("traits"):
         lines.append("别人常觉得 TA：" + "、".join(p["traits"]))
     if p.get("schedule_hint"):
@@ -334,10 +336,8 @@ def core_block(p: dict, store: Store) -> str:
         lines.append(f"一天里比较有精神的时候：{p['energy_time']}（商量计划、什么时候做事时可以参考；不要据此自己设提醒）")
     if p.get("mbti_hint"):
         lines.append(f"MBTI（只是好玩，不用来判断）：{p['mbti_hint']}")
-    cur = journey.current(store)
     if ws:
-        lines.append(f"TA 的 {len(ws)} 个愿望和路径（蜕变计划页上能看到的就是这些）：\n" + "\n".join(
-            journey.path_text(store, w) + ("  ← TA 正在看这个" if cur and w["id"] == cur["id"] else "") for w in ws))
+        lines.append(f"TA 的 {len(ws)} 个愿望（蜕变计划页上能看到的就是这些）：\n" + loop.agent_text(store))
     else:
         lines.append("TA 还没有愿望。")
     gone = [w for w in journey.wishes(store, include_archived=True) if w["archived"]]
@@ -353,16 +353,9 @@ def core_block(p: dict, store: Store) -> str:
     if ts:
         lines.append("你帮 TA 安排着的定时任务：" + "；".join(f"{t['title']}（{t['when']}）" for t in ts[:8]))
     if journey.is_resting(store):
-        lines.append("今天是 TA 的偷懒日：习惯和小步都暂停了，今天安排的小步已挪到明天。今天别推荐任务、别提醒要做的事，陪 TA 聊天、休息就好。")
+        lines.append("今天是 TA 的偷懒日：今天日程表上的卡已挪到明天。今天别推荐任务、别提醒要做的事，陪 TA 聊天、休息就好。")
     today = day_key()
-    steps = journey.todo_by_plan(store.steps(400), today)[:8]
-    if steps:
-        lines.append("待做的小步（括号里是 TA 安排的日子）：" + "；".join(
-            f"[{s['id']}] {s['title']}" + (f"（{journey.plan_label(journey.planned_day(s, today), today)}）" if journey.planned_day(s, today) else "")
-            for s in steps))
-    done = [s for s in store.steps() if s["status"] == "done"][:3]
-    if done:
-        lines.append("最近完成：" + "；".join(s["title"] for s in done))
+    lines.append(loop.schedule_text(store))
     total = growth.total_xp(store)
     lines.append(f"陪伴第 {store.counts()['days']} 天；累计经验 {total}（Lv{growth.level(store)['lv']}）。"
                  + town.summary(store) + "具体数字用 look_up(growth) 查。")
@@ -387,7 +380,8 @@ def system_prompt(store: Store, retrieved: list[dict]) -> str:
     if doc:
         s += ("\n\n## 你记得的关于 TA 的事（这是你知道的全部要点；自然地用上，别一条条念出来；"
               "没写在这里、也不在聊天里的事，就是你不知道，别编）\n" + doc)
-    nb = (p.get("notebook") or {}).get("text") or ""
+    notebook = p.get("notebook") or {}
+    nb = memory.without_forgotten(notebook.get("text"), notebook.get("day") or notebook.get("updated_at"), memory.forgotten(store))
     if nb:
         s += "\n\n## 你的笔记本（夜里整理的近况和时间线）\n" + clip(nb, 1200)
     yes = finds.liked(store)
@@ -395,7 +389,7 @@ def system_prompt(store: Store, retrieved: list[dict]) -> str:
         s += "\n\n## 你注意到、TA 也说「像我」的事（自然地用上，别一条条念）\n" + "\n".join(f"- {t}" for t in yes[:6])
     edge = (now() - timedelta(hours=HISTORY_HOURS)).date().isoformat()
     # 宠物和徽章已经下架：旧小结里提到它们的那几天不再放进来，免得小光还以为它们在
-    older = [d for d in store.digests(14) if d["day"] < edge and not town.RETIRED.search(d["summary"] or "")][:7]
+    older = [d for d in store.digests(14) if d["day"] < edge and d["summary"] and not town.RETIRED.search(d["summary"])][:7]
     if older:
         s += ("\n\n## 更早几天的小结（那几天的原话已经不在下面的对话里了，需要细节就用 search_past(chats)）\n"
               + "\n".join(f"- {d['day'][5:]}：{d['summary']}" for d in reversed(older)))
@@ -462,6 +456,7 @@ def history(store: Store) -> list[dict]:
             last_day = d
         out.append({"role": m["role"], "content": c})
         note = act_note(m.get("meta")) if m["role"] == "assistant" else ""
+        note = memory.without_forgotten(note, m["created_at"], gone)
         if note:      # 单独一条系统消息，不混进小光的原话里（混进去模型会学着在回复里写括号说明）
             out.append({"role": "system", "content": note})
     return out
@@ -494,12 +489,6 @@ def context_note(retrieved: list[dict], store: Store | None = None) -> str:
     if facts:
         s += ("\n\n## 和这句话可能有关的、更早的记忆（上面「你记得的」里放不下的）\n"
               + "\n".join(f"- {m['text']}（{m['created_at'][:10]}）" for m in facts))
-    # 只放「更正过的」（旧 → 新）：模型要知道现在的说法。TA 让删掉的不放——它已经从记忆、笔记本和带进来的旧对话里都拿掉了，
-    # 再在这里写一遍「别提 X」，反而把 X 摆到模型眼前（2026-11-12 真实模型对照：删掉的事被提起的次数更多）
-    gone = [f for f in (memory.forgotten(store) if store is not None else []) if f["new"]]
-    if gone:   # 前几天的对话原话里可能还有旧说法。放在离这句话最近的地方说，模型才不会照着旧话接
-        s += ("\n\n## TA 更正过的（照现在的说法来）\n" + memory.forgotten_text(gone)
-              + "\n旧的说法别再提起，也别拿来猜 TA 的情况，哪怕前面的对话里 TA 说过。")
     return s
 
 
@@ -518,7 +507,12 @@ def search_chats(store: Store, query: str, k: int = 6) -> list[dict]:
                                  (f"%{w}%",)):
             e = scores.setdefault(r["id"], [0, dict(r)])
             e[0] += 3 if w == q else 1
-    best = sorted(scores.values(), key=lambda e: (e[0], e[1]["created_at"]), reverse=True)[:k]
+    gone = memory.forgotten(store)
+    for e in scores.values():
+        row = e[1]
+        row["content"] = memory.without_forgotten(row["content"], row["created_at"], gone)
+    best = sorted((e for e in scores.values() if any(w in e[1]["content"] for w in terms)),
+                  key=lambda e: (e[0], e[1]["created_at"]), reverse=True)[:k]
     return [{"date": e[1]["created_at"][:16].replace("T", " "), "who": "TA" if e[1]["role"] == "user" else "你",
              "text": clip(e[1]["content"], 140)} for e in best]
 
@@ -720,7 +714,7 @@ def run_tool(store: Store, name: str, args: dict, user_text: str = "", routed: s
                 out["note"] = "没有存下的记录：只有 TA 在两分钟启动结束时勾了「让小光记住这次体验」才会留下。照实说，别编"
             return out
         if src in ("", "memory"):
-            out["memories"] = [{"text": m["text"], "date": m["created_at"][:10]} for m in store.search(q, k=5)]
+            out["memories"] = [{"text": m["text"], "date": m["created_at"][:10]} for m in memory.context_entries(store, store.search(q, k=12))[:5]]
         if src in ("", "chats"):
             out["chats"] = search_chats(store, q)
         if not out.get("memories") and not out.get("chats"):
@@ -799,9 +793,12 @@ def run_tool(store: Store, name: str, args: dict, user_text: str = "", routed: s
             return {"ok": False, "skipped": True,
                     "error": f"TA 这句话和「{cand['title']}」对不上，别替 TA 打勾。如果 TA 说的是一件新做成的事，用 propose_moment 提议留成一个瞬间；"
                              f"如果觉得可能就是这一步，问一句「是不是『{clip(cand['title'], 16)}』这一步做完啦？」，TA 说是再打勾。"}
-        s = store.complete_step(cand["id"])
-        xp = growth.award(store, "action", ref="step:" + s["id"], note="完成：" + s["title"])
-        store.log("plan", "完成了：" + s["title"])
+        with store.tx():
+            try:
+                s = loop.done(store, cand["id"])
+            except ValueError as e:
+                return {"ok": False, "error": str(e)}
+            xp = loop.completion_xp(store, s)
         out = {"ok": True, "step": s, "xp": xp}
         cleared = journey.steps_cleared(store, s)
         if cleared:
@@ -835,7 +832,7 @@ def run_tool(store: Store, name: str, args: dict, user_text: str = "", routed: s
                         + "。界面上会给出：明天继续 / 调整计划 / 聊聊天"}
     if name == "edit_plan":
         keys = ("title", "due_day", "due_in_days", "shift_days", "freq", "per_week", "status", "vision_text", "now_text",
-                "text", "feeling", "day", "wish", "why", "delete")
+                "text", "feeling", "day", "wish", "why", "delete", "at", "minutes")
         patch = {k: args.get(k) for k in keys if args.get(k) not in (None, "")}
         if removing and user_text:      # 删之前：TA 这句话有没有点到这一项（模型自己挑一个、填上准确 id 的，也拦得住）
             last_ai = next((m["content"] for m in reversed(store.messages(6)) if m["role"] == "assistant" and m["content"]), "")
@@ -925,10 +922,9 @@ def run_tool(store: Store, name: str, args: dict, user_text: str = "", routed: s
         h = journey.find_habit(store, str(args.get("title") or ""))
         if not h:
             return {"ok": False, "error": "没找到对应的习惯", "habits": [x["title"] for x in journey.habits(store)]}
-        _, created = journey.check_habit(store, h["id"])
-        xp = growth.award(store, "action", ref=f"habit:{h['id']}:{day_key()}", note="打卡：" + h["title"]) if created else None
+        created, xp = loop.check_habit(store, h["id"])
         h = next(x for x in journey.habits(store) if x["id"] == h["id"])
-        return {"ok": True, "habit": {"title": h["title"], "week": h["week"], "need": h["need"], "freq_text": h["freq_text"]},
+        return {"ok": True, "habit": {"title": h["title"], "week": h["week"], "need": h["week_need"], "freq_text": h["freq_text"]},
                 "already": not created, "xp": xp}
     if name == "suggest_feature":
         f = acts.FEATURES.get(str(args.get("feature") or ""))
@@ -1059,8 +1055,10 @@ def chat(store: Store, user_text: str, *, extract: bool = True, topic: str = "")
     _, shown = memory.memory_doc(store)
     retrieved = []
     if store.counts()["memories"] > len(shown):
-        prev_user = next((m["content"] for m in reversed(store.messages(6)[:-1]) if m["role"] == "user" and m["content"]), "")
-        retrieved = [m for m in store.search(user_text + " " + clip(prev_user, 200), k=40) if m["id"] not in shown][:4]
+        prior = next((m for m in reversed(store.messages(6)[:-1]) if m["role"] == "user" and m["content"]), {})
+        prev_user = memory.without_forgotten(prior.get("content"), prior.get("created_at"), memory.forgotten(store))
+        retrieved = [m for m in memory.context_entries(store, store.search(user_text + " " + clip(prev_user, 200), k=40))
+                     if m["id"] not in shown][:4]
     if retrieved:
         yield ("mood", {"id": MOODS["recall"]})
     yield ("context", {"memories": [{"id": m["id"], "text": m["text"], "status": m["status"],

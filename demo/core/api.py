@@ -1,21 +1,21 @@
 """Pieces shared by server.py and routes.py."""
 from __future__ import annotations
 
-from . import academy, cheer, finds, weekly, growth, journey, kickstart, portrait, scenes, scheduler, tasks, topics, town
+from . import academy, cheer, finds, weekly, growth, journey, kickstart, loop, memory, portrait, scenes, scheduler, tasks, topics, town
 from .store import Store
 from .util import agent_name, named
 
-VERSION = "3.22.0"
+VERSION = "4.0.0"
 
 # 「点子」：点一下就进入一个可体验的 Agent 场景。每一项都必须有真实可玩的
 # 后端状态机，不做纯展示的假卡片。
 IDEAS = [
-    {"id": "seven_steps_lite", "title": "显化你的愿望", "scene": "seven_steps_lite", "kind": "tune", "minutes": 4, "cta": "开始显化",
-     "group": "愿望", "prompt": "想用显化七步，把一个愿望想清楚、更相信它。",
-     "desc": "跟着显化七步走一遍：说清它，消除怀疑，今天就行动，把它交给时间。"},
-    {"id": "relearn", "title": "调整现有计划", "scene": "relearn", "kind": "tune", "minutes": 2, "cta": "调一调",
-     "group": "愿望", "prompt": "最近状态变了，想把计划调一调。",
-     "desc": "说说现在的你，小光按你的状态一键调整现有计划。"},
+    {"id": "choice", "title": "两难怎么选", "scene": "choice", "kind": "tune", "minutes": 4, "cta": "比较两个选项",
+     "group": "生活练习", "prompt": "我有两个选项，想理清取舍。",
+     "desc": "两个选项各有舍不得的地方。把取舍摆在一起，看看哪一点最要紧。"},
+    {"id": "wording", "title": "这句话怎么说", "scene": "wording", "kind": "tune", "minutes": 2, "cta": "试着说一句",
+     "group": "生活练习", "prompt": "有句话难开口，想试试怎么说。",
+     "desc": "把难开口的请求、拒绝或解释，写成一段你愿意亲口说的话。"},
     {"id": "kickstart", "title": "两分钟启动", "scene": "", "kind": "kick", "minutes": 2,
      "group": "日常", "prompt": "有件事想做，但一直开始不了。",
      "desc": "把任务变得不靠意志也能做。"},
@@ -57,8 +57,15 @@ def preferences(p: dict) -> dict:
 
 def bootstrap(st: Store) -> dict:
     """Everything the client needs to render the whole shell in one request."""
+    journey.current(st)
+    plan = loop.board(st)
+    j = journey.board(st)
+    active_ids = {s["id"] for s in loop.active_steps(st)}
     g = growth.state(st)          # 会结算每日任务、交出「升级了」的一次性标记，所以先于读画像
     p = st.profile()
+    gone = memory.forgotten(st)
+    if nb := p.get("notebook"):
+        p["notebook"] = memory.redact_fields(nb, nb.get("day") or nb.get("updated_at"), gone, "text")
     read = st.read_ids()
     nm = agent_name(p)            # 系统文案里的「小光」换成 TA 起的名字（TA 写的内容不动）
     g["daily"]["tasks"] = named(g["daily"]["tasks"], nm)
@@ -70,8 +77,8 @@ def bootstrap(st: Store) -> dict:
         "growth": g,
         "town": town.state(st),
         "counts": st.counts(),
-        "memories": st.memories(limit=120),
-        "steps": st.steps(400),
+        "memories": memory.context_entries(st, st.memories(limit=120), historical_intent=True),
+        "steps": [s for s in st.steps(400) if s["status"] != "todo" or s["id"] in active_ids],
         "records": st.records(400),
         "messages": st.messages(60),
         "activity": [{**a, "text": named(a["text"], nm)} for a in st.activity(30)],
@@ -81,7 +88,8 @@ def bootstrap(st: Store) -> dict:
         "ideas": named(IDEAS, nm),
         "academy": [{**a, "read": a["id"] in read} for a in academy.catalog()],
         "prefs": preferences(p),
-        "journey": journey.board(st),
+        "journey": j,
+        "loop": plan,
         "cheer": cheer.get(st),
         "tasks": tasks.list_for(st.uid),
         "digests": st.digests(21),       # 夜里整理 = 小光的笔记本，一晚一页

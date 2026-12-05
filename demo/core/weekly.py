@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from datetime import date, datetime, timedelta
 
-from . import finds, llm
+from . import finds, llm, memory
 from .util import agent_name, clip, iso, now
 
 LABEL = {"rest": "休息日"}
@@ -70,7 +70,9 @@ def material(st, week: str) -> tuple[str, str, int]:
         out += ["", "## 上一页（上一周）", f"《{pg.get('title', '')}》{pg['body']}"]
     else:
         out += ["", "## 上一页", "（没有。这是笔记本里关于 TA 的第一页，不要提上一页、上周）"]
-    nb = (st.profile().get("notebook") or {}).get("text") or ""
+    notebook = st.profile().get("notebook") or {}
+    gone = memory.forgotten(st)
+    nb = memory.without_forgotten(notebook.get("text"), notebook.get("day") or notebook.get("updated_at"), gone)
     if nb:
         out += ["", "## 笔记本里的近况（背景）", clip(nb, 800)]
     corpus = []
@@ -96,6 +98,7 @@ def material(st, week: str) -> tuple[str, str, int]:
         out += ["", "## 用两分钟启动开始的事"] + [f"- {_md(k['day'])} {k['task']}" for k in kicks]
     msgs = [dict(r) for r in st.c.execute("SELECT content, created_at FROM msg WHERE role='user' AND created_at>=? AND created_at<=? "
                                           "ORDER BY created_at", (lo, hi)) if len(r["content"] or "") <= 1200]
+    msgs = [x for m in msgs if (x := memory.redact_fields(m, m["created_at"], gone, "content"))["content"]]
     if msgs:
         pick = msgs if len(msgs) <= 70 else msgs[:20] + msgs[-50:]
         out += ["", "## TA 在聊天里说的话"] + [f"- {_md(m['created_at'])} {m['created_at'][11:16]} {clip(m['content'], 100)}" for m in pick]
@@ -128,6 +131,9 @@ def write(st, week: str, final: bool = True) -> dict | None:
     out = llm.complete_json([{"role": "system", "content": PROMPT.replace("{name}", agent_name(st.profile()))}, {"role": "user", "content": clip(text, 14000)}], timeout=90)
     page = clean(out, corpus)
     if not page:
+        return None
+    page = memory.redact_fields(page, week, memory.forgotten(st), "title", "body", "quotes", "bits")
+    if not page["body"]:
         return None
     st.save_week(week, page, final)
     st.log("memory", f"{agent_name(st.profile())}把 {week[5:]} 那一周写进了笔记本：「{page['title']}」")
@@ -178,7 +184,7 @@ def scraps(st, ref: datetime | None = None) -> list[dict]:
 def view(st) -> dict:
     """给页面用：这一周（草稿或碎片）+ 已经写好的几页（新的在前）。"""
     cur = week_key()
-    pages = st.week_pages(16)
+    pages = [p for p in st.week_pages(16) if p["page"].get("body")]
     return {"current": cur, "draft": next((p for p in pages if p["week"] == cur), None),
             "pages": [p for p in pages if p["week"] < cur], "scraps": scraps(st),
             "created": (st.profile().get("created_at") or "")[:10]}

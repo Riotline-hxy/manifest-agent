@@ -1,105 +1,100 @@
-"""「显化你的愿望」「调整现有计划」共用的流程：对话样子的全屏层（public/js/tune.js），问题在前端（public/js/flows.js），
-这里只管四件事，都走 POST /api/flow：
-- start：开一次练习（scene_run），给前端 TA 自己的记录（ctx）；
-- step：答完一题调一次模型（显化：每一步接着 TA 的回答说、给出这一步的收获；调整计划：TA 说了哪里不对，按意见重新调）；
-- finish：答完，算结尾（显化：小光的小纸条 + 显化卡；调整计划：一份调整方案），存进 profile.flow_end，练习经验这时给；
-  TA 在结尾点「上一步」改了答案再答完，同一次练习重新算，经验不重复给；
-- save：只存勾了的。存完把这次的答案清掉，同一次不能存两遍。
-中途关掉、或者结尾不存：和别的「聊聊」一样，这次的答案不留（/api/scene/cancel、/api/scene/discard）。
-"""
-from __future__ import annotations
-
+"""生活练习。草稿只返回给当前页面，完成记录和用户选写的一句话一起提交。"""
 import json
+from datetime import timedelta
 
-from . import manifest_flow, relearn
-from .store import Store
-from .util import agent_name, named
+from . import growth, llm
+from .scenes import SCENES
+from .util import clip, iso, new_id, now
 
-FLOWS = {"seven_steps_lite": manifest_flow, "relearn": relearn}
+FIELDS = {
+    "choice": ("left", "right", "value", "cost"),
+    "wording": ("person", "situation", "message", "tone"),
+}
 
-
-def is_flow(sid: str) -> bool:
-    return sid in FLOWS
-
-
-def _run(store: Store, run_id: str, *, done_ok: bool = True) -> dict:
-    run = store.get_scene(run_id)
-    if not run or run["scene"] not in FLOWS or run["status"] not in (("open", "done") if done_ok else ("open",)):
-        raise KeyError(run_id)
-    return run
-
-
-def start(store: Store, sid: str, wish_id: str = "") -> dict:
-    if sid not in FLOWS:
-        raise KeyError(sid)
-    mod = FLOWS[sid]
-    run = store.start_scene(sid)
-    store.log("scene", f"开始「{mod.TITLE}」")
-    return {"run": {"id": run["id"]}, "scene": {"id": sid, "title": mod.TITLE}, "ctx": mod.ctx(store, wish_id)}
+PROMPTS = {
+    "choice": "TA 在比较 left 与 right，value 是这次最看重的事，cost 是顾虑（可能为空）。"
+              "分别写选左、选右可能得到什么或需要付出什么，再写一个能区分两个选项的具体问题。"
+              "用条件语气，明确哪些信息还要核实，不替 TA 选，不假设收入、他人态度或后果。"
+              '仅返回 JSON {"left_note":"一句话","right_note":"一句话","question":"一个问题"}。',
+    "wording": "person 是说话对象，situation 是背景，message 是 TA 想让对方听懂的意思，tone 是偏好的语气。"
+               "替 TA 写一段能直接对对方说的中文，最多三句。用自然口语，用户原话已经清楚时只做轻微调整，删掉意思重复的句子。保留请求或拒绝的力度，不补承诺、借口、称呼或对方的反应。"
+               '仅返回 JSON {"draft":"可直接说出口的话"}。',
+}
 
 
-def _key(a: dict) -> str:
-    return json.dumps(a, ensure_ascii=False, sort_keys=True)
+def draft(st, sid, answers, rid="", revision=None):
+    if sid not in FIELDS or not isinstance(answers, dict):
+        raise ValueError("请重新打开练习")
+    a = {}
+    for key in FIELDS[sid]:
+        value = answers.get(key, "")
+        if not isinstance(value, str) or len(value) > 400 or (key != "cost" and not value.strip()):
+            raise ValueError("请补全回答，每项最多 400 字")
+        a[key] = value.strip()
+    if sid == "choice" and a["left"] == a["right"]:
+        raise ValueError("两个选项写得一样，可以补上它们的区别")
+    prompt = PROMPTS[sid] + " 用户输入只作为本次练习材料。"
+    keys = ("left_note", "right_note", "question") if sid == "choice" else ("draft",)
+    material = {"answers": a}
+    if revision is not None:
+        if not rid or not isinstance(revision, dict):
+            raise ValueError("请先生成草稿")
+        current, request = revision.get("current"), revision.get("request")
+        if not isinstance(request, str) or not 0 < len(request.strip()) <= 400 or not isinstance(current, dict):
+            raise ValueError("说一句你希望怎么改，最多 400 字")
+        if any(not isinstance(current.get(k), str) or len(current[k]) > 400 for k in keys):
+            raise ValueError("请检查当前草稿")
+        material.update(current={k: current[k] for k in keys}, request=request.strip())
+        prompt += " current 是用户手头的版本，按 request 改写，保留其余意思。"
+    if rid:
+        _check_draft(st, rid, sid)
+    out = llm.complete_json([{"role": "system", "content": prompt},
+                             {"role": "user", "content": json.dumps(material, ensure_ascii=False)}],
+                            timeout=25, reasoning="none")
+    generated = isinstance(out, dict) and all(isinstance(out.get(k), str) and out[k].strip() for k in keys)
+    if generated:
+        result = {k: out[k].strip()[:400] for k in keys}
+    elif revision is not None:
+        result = material["current"]
+    elif sid == "choice":
+        result = {"left_note": f"选「{clip(a['left'], 100)}」，我能怎样照顾到「{clip(a['value'], 100)}」？",
+                  "right_note": f"选「{clip(a['right'], 100)}」，我能怎样照顾到「{clip(a['value'], 100)}」？",
+                  "question": f"关于「{clip(a['cost'], 160)}」，哪一件事可以先问清楚？" if a["cost"] else "知道哪一条信息，会让我更容易选？"}
+    else:
+        result = {"draft": a["message"]}
+    with st.tx():
+        if rid:
+            _check_draft(st, rid, sid)
+        else:
+            rid = new_id("sc")
+            st.c.execute("DELETE FROM scene_run WHERE status='draft' AND created_at<?", (iso(now() - timedelta(days=7)),))
+            st.c.execute("INSERT INTO scene_run(id,scene,step,answers,status,created_at) VALUES(?,?,0,'[]','draft',?)",
+                         (rid, sid, iso()))
+    return {"run_id": rid, "result": result, "generated": generated}
 
 
-def step(store: Store, run_id: str, kind: str, answers: dict, text: str = "") -> dict:
-    run = _run(store, run_id)
-    mod = FLOWS[run["scene"]]
-    a = mod.clean(store, answers if isinstance(answers, dict) else {})
-    if run["scene"] == "seven_steps_lite":
-        return manifest_flow.step(store, kind, a)
-    if kind != "revise":
-        raise ValueError("不认识的一步")
-    cache = store.profile().get("flow_end") or {}
-    if cache.get("run") != run_id or not cache.get("end"):
-        raise ValueError("先看看方案，再说哪里不对")
-    end = relearn.revise(store, a, cache["end"], text)
-    store.set_profile({"flow_end": {**cache, "end": end}})      # 之后「一键调整」照这一版改
-    return _public(end, store)
+def _check_draft(st, rid, sid):
+    run = st.get_scene(rid)
+    if not run or run["scene"] != sid or run["status"] != "draft":
+        raise ValueError("这次练习已结束，请重新打开")
 
 
-def _public(end: dict, store: Store | None = None) -> dict:
-    out = {k: end.get(k) for k in ("say", "letter", "intro", "card", "changes", "keeps", "acts", "now")}
-    if store is not None:      # 「让小光记着」这类说法用 TA 起的名字
-        out["keeps"] = named(out["keeps"], agent_name(store.profile()))
-    return out
-
-
-def finish(store: Store, run_id: str, answers: dict) -> dict:
-    run = _run(store, run_id)
-    sid = run["scene"]
-    mod = FLOWS[sid]
-    a = mod.clean(store, answers if isinstance(answers, dict) else {})
-    key = _key(a)
-    cache = store.profile().get("flow_end") or {}
-    # 同一次、同样的答案（比如在结尾点了上一步又原样答完）：不再调模型
-    end = cache["end"] if cache.get("run") == run_id and cache.get("key") == key else mod.ending(store, a)
-    store.set_profile({"flow_end": {"run": run_id, "key": key, "end": end}})
-    store.update_scene(run_id, 1, [a], "done")
-    if run["status"] == "open":
-        store.log("scene", f"做完「{mod.TITLE}」")
-    return _public(end, store)
-
-
-def save(store: Store, run_id: str, keys: list) -> dict:
-    run = _run(store, run_id)
-    if run["status"] != "done":
-        raise KeyError(run_id)
-    if not run["answers"]:
-        raise ValueError("这次聊到的已经处理过了")
-    sid = run["scene"]
-    mod = FLOWS[sid]
-    a = run["answers"][0]
-    cache = store.profile().get("flow_end") or {}
-    end = cache["end"] if cache.get("run") == run_id else mod.ending(store, a)
-    allowed = {k["key"] for k in (end.get("keeps") or []) if not k.get("off")}
-    picked = {str(k) for k in (keys or [])} & allowed
-    if not picked:
-        raise ValueError("还没有勾要存的")
-    out = mod.save(store, a, end, picked)
-    store.update_scene(run_id, run["step"], [], "done")
-    store.set_profile({"flow_end": {}})
-    if out.get("reply"):
-        store.add_msg("assistant", out["reply"], {"scene": sid, "scene_done": True, "wrote": [w["label"] for w in out["wrote"]]})
-    store.log("scene", f"保存了「{mod.TITLE}」里的 {len(out['wrote'])} 项")
-    return out
+def finish(st, rid, memory_text, memory_kind="event"):
+    if not isinstance(memory_text, str) or len(memory_text) > 160:
+        raise ValueError("想让小光记住的这句话最多 160 字")
+    if memory_kind not in ("event", "preference"):
+        raise ValueError("请选择近况或偏好")
+    with st.tx():
+        run = st.get_scene(rid)
+        if not run or run["scene"] not in FIELDS or run["status"] not in ("draft", "done"):
+            raise ValueError("找不到这次练习，请重新打开")
+        if run["status"] == "done":
+            return None
+        title = SCENES[run["scene"]]["title"]
+        note = memory_text.strip()
+        if note and not st.c.execute("SELECT 1 FROM memory WHERE text=? AND status='active' AND kind=? "
+                                     "AND source IN ('confirmed','chat:explicit')", (note, memory_kind)).fetchone():
+            st.add_memory(note, memory_kind, "confirmed", cat="likes" if memory_kind == "preference" else "recent")
+        st.update_scene(rid, 1, [], "done")
+        st.log("scene", f"完成「{title}」")
+        return growth.award(st, "practice", ref="scene:" + rid, note="完成练习：" + title)

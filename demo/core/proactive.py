@@ -13,7 +13,7 @@ from __future__ import annotations
 import random
 from datetime import timedelta
 
-from . import acts, journey, llm, nudges, town, voice
+from . import acts, journey, llm, nudges, town, voice, loop, memory
 from .util import clip, now, parse_iso
 
 KIND_GOAL = {
@@ -26,26 +26,29 @@ FEATURE_WHY = {
     "kickstart": "有一个小步放了好几天还没开始",
     "meditation": "最近事情有点多",
     "gratitude": "最近好像有点累，可以停下来数数身边的好事",
-    "seven_steps_lite": "还没许过一个自己的愿望",
-    "relearn": "还没回头看过这周的计划做得怎么样",
+    "choice": "可以用来比较两个难选的选项",
+    "wording": "可以用来练习一句难开口的话",
     "town": "攒的金币够盖一样新东西了",
 }
 
 
 def _recent_user_lines(st, days: int = 3) -> list[str]:
     edge = (now() - timedelta(days=days)).isoformat()
-    out = [m["content"] for m in st.messages(40) if m["role"] == "user" and m["content"] and (m["created_at"] or "") >= edge]
+    gone = memory.forgotten(st)
+    out = [text for m in st.messages(40) if m["role"] == "user" and (m["created_at"] or "") >= edge
+           and (text := memory.without_forgotten(m["content"], m["created_at"], gone))]
     return [clip(t, 60) for t in out[-6:]]
 
 
 def _chat_material(st) -> list[str]:
     lines = []
-    nb = (st.profile().get("notebook") or {}).get("text") or ""
+    nb = st.profile().get("notebook") or {}
+    nb = memory.without_forgotten(nb.get("text"), nb.get("day") or nb.get("updated_at"), memory.forgotten(st))
     for l in nb.splitlines():
         if l.startswith(("最近的生活", "在意的人", "心情和状态")) and "：" in l:
             lines.append(l)
     edge = (now() - timedelta(days=14)).isoformat()
-    for m in st.memories(statuses=("active",), limit=40):
+    for m in memory.context_entries(st, st.memories(statuses=("active",), limit=40)):
         if (m["updated_at"] or "") >= edge and m["kind"] in ("event", "identity", "preference"):
             lines.append(m["text"])
     lines += ["TA 前两天说过：" + t for t in _recent_user_lines(st)]
@@ -60,12 +63,18 @@ def _plan_material(st) -> list[str]:
 def _feature_pick(st) -> str | None:
     counts = {r[0]: r[1] for r in st.c.execute("SELECT scene, COUNT(*) FROM scene_run WHERE status='done' GROUP BY scene")}
     kicks = st.c.execute("SELECT COUNT(*) FROM kick_run").fetchone()[0]
-    old = [s for s in st.steps() if s["status"] == "todo" and not journey.planned_day(s)
+    old = [s for s in loop.active_steps(st) if not journey.planned_day(s)
            and (now() - (parse_iso(s["created_at"]) or now())).days >= 3]
     options = []
     if old and not kicks:
         options.append("kickstart")
-    for f in ("meditation", "gratitude", "seven_steps_lite", "relearn"):
+    recent = " ".join(_recent_user_lines(st))
+    candidates = ["meditation", "gratitude"]
+    if any(word in recent for word in ("纠结", "两个选项", "不知道选", "怎么选")):
+        candidates.append("choice")
+    if any(word in recent for word in ("难开口", "怎么开口", "怎么跟", "怎么拒绝", "该怎么说")):
+        candidates.append("wording")
+    for f in candidates:
         if not counts.get(f):
             options.append(f)
     try:
@@ -108,8 +117,10 @@ def compose(st, pick: dict) -> dict:
     name = p.get("agent_name") or "小光"
     nick = p.get("nickname") or ""
     t = now()
-    sent = [m["content"] for m in st.messages(60) if m["role"] == "assistant" and (m.get("meta") or {}).get("proactive")][-4:]
-    recent = [f"{'TA' if m['role'] == 'user' else '你'}：{clip(m['content'], 60)}" for m in st.messages(8) if m["content"]][-4:]
+    gone = memory.forgotten(st)
+    rows = [clean for m in st.messages(60) if (clean := memory.redact_fields(m, m["created_at"], gone, "content"))["content"]]
+    sent = [m["content"] for m in rows if m["role"] == "assistant" and (m.get("meta") or {}).get("proactive")][-4:]
+    recent = [f"{'TA' if m['role'] == 'user' else '你'}：{clip(m['content'], 60)}" for m in rows[-4:]]
     system = (f"你是「{name}」，{('TA 叫' + nick + '，') if nick else ''}你是 TA 的朋友。现在你想主动给 TA 发一条微信，就像朋友想起对方时随手发的那种。\n\n"
               + voice.render(p.get("persona") or "gentle", nick) + "\n\n"
               "这条消息的要求：\n"
@@ -127,7 +138,7 @@ def compose(st, pick: dict) -> dict:
     out = llm.complete_json([{"role": "system", "content": system}, {"role": "user", "content": user}], timeout=30, reasoning=None)
     text = clip(((out or {}).get("text") or "").strip(), 120)
     if not text:      # 模型不可用：只用材料里的事实，说得朴素一点
-        text = {"chat": "想起你前两天说的事了，后来怎么样啦？", "plan": f"{pick['material'][0].split('（')[0]}，今天要不要动一小下？",
+        text = {"chat": "这两天有什么想聊聊的吗？", "plan": f"{pick['material'][0].split('（')[0]}，今天要不要动一小下？",
                 "feature": f"想邀请你试试「{acts.FEATURES.get(pick.get('feature') or '', {}).get('title', '一个小练习')}」，几分钟就好。",
                 "cheer": f"还记得你{pick['material'][0]}，我一直替你高兴。"}[pick["kind"]]
     extra = [acts.entry(pick["feature"])] if pick.get("feature") else []

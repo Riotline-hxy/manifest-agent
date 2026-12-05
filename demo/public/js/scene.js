@@ -21,8 +21,13 @@ export function toStep(s, title) {
 }
 
 export function startScene(sceneId, { onFinish } = {}) {
-  // 显化你的愿望、调整现有计划：对话样子的一页（tune.js，问题在 flows.js）
-  if (sceneId === "relearn" || sceneId === "seven_steps_lite") return openTune(sceneId);
+  // 两难怎么选、这句话怎么说：对话样子的一页（tune.js，问题在 flows.js）
+  if (sceneId === "wording" || sceneId === "choice") return openTune(sceneId);
+  if (["seven_steps_lite", "relearn"].includes(sceneId)) {
+    go("ideas");
+    toast("这个旧练习已收起，可以在点子里挑一个新练习");
+    return;
+  }
   let runId = null, title = "";
   // 背景音乐要在点击的这一下就开始放（手机浏览器的规矩），所以不等接口返回
   const src = (state.data?.scenes || []).find((s) => s.id === sceneId)?.music;

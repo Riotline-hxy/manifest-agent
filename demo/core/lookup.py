@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from datetime import timedelta
 
-from . import academy, growth, journey, nudges, report, tasks, town
+from . import academy, growth, journey, loop, memory, nudges, report, tasks, town
 from .scenes import SCENES
 from .util import clip, now
 
@@ -48,9 +48,7 @@ def _wish_block(st, w: dict, steps: list[dict]) -> list[str]:
         out.append(f"  定下时 TA 说自己：{w['now_text']}")
     for s_ in steps:
         if s_.get("wish_id") == w["id"] and s_["status"] == "todo":
-            plan = journey.planned_day(s_)
-            out.append(f"  - 小步 [{s_['id']}] {s_['title']}（{_md(s_['created_at'])} 加的"
-                       + (f"，安排在{journey.plan_label(plan)}" if plan else "") + "）")
+            out.append("  - " + loop.card_text(st, s_))
     out.append(f"  轨迹上 {w['count']} 个瞬间，{w['days']} 天有记录")
     return out
 
@@ -63,15 +61,16 @@ def look_up(st, area: str, query: str = "") -> dict:
     today = now().date()
 
     if area == "plan":
+        L += loop.plan_context(st)
         ws = journey.wishes(st)
-        steps = st.steps(200)
+        steps = loop.active_steps(st)
         if not ws:
             L.append("还没有愿望。")
         for w in ws:
             L += _wish_block(st, w, steps)
         loose = [s_ for s_ in steps if s_["status"] == "todo" and not s_.get("wish_id")]
         if loose:
-            L.append("没挂在愿望下的小步：" + "；".join(f"[{s_['id']}] {s_['title']}" for s_ in loose[:8]))
+            L.append("没挂在愿望下的小步：" + "；".join(loop.card_text(st, s_) for s_ in loose[:8]))
         gone = [w for w in journey.wishes(st, include_archived=True) if w["archived"]]
         if gone:
             L.append("收起的愿望（可以找回）：" + "；".join(f"[{w['id']}] {w['title']}" for w in gone))
@@ -84,7 +83,7 @@ def look_up(st, area: str, query: str = "") -> dict:
         w = journey._pick(ws, q) if q else journey.current(st)
         if not w:
             return {"ok": False, "error": "没找到这个愿望", "have": [x["title"] for x in ws]}
-        L += _wish_block(st, w, st.steps(200))
+        L += _wish_block(st, w, loop.active_steps(st))
         if w["archived"]:
             L.append("（这个愿望已经收起了）")
         if w.get("prompts"):
@@ -104,7 +103,8 @@ def look_up(st, area: str, query: str = "") -> dict:
             L.append("现在没有习惯。")
         for h in hs:
             streak = nudges._streak(h["days"], today)
-            L.append(f"[{h['id']}] {h['title']}（{title.get(h['wish_id'], '')}）{h['freq_text']}，本周 {h['week']}/{h['need']}，"
+            current = f"本周 {h['week']}/{h['week_need']}" if h["week_need"] else "本周暂停"
+            L.append(f"[{h['id']}] {h['title']}（{title.get(h['wish_id'], '')}）常规{h['freq_text']}，{current}，"
                      f"今天{'已打卡' if h['today'] else ('先跳过了' if h['skipped'] else '还没打卡')}，累计 {h['total']} 次"
                      + (f"，连续 {streak} 天" if streak >= 2 else "")
                      + "；最近两周：" + ("、".join(d[5:] for d in h["days"]) or "没有"))
@@ -113,14 +113,11 @@ def look_up(st, area: str, query: str = "") -> dict:
             L.append("收起的习惯（可以找回）：" + "；".join(f"[{h['id']}] {h['title']}" for h in gone[:8]))
 
     elif area == "steps":
-        steps = st.steps(200)
+        steps = loop.active_steps(st) + [s for s in st.steps(200) if s["status"] != "todo"]
         for label, status, n in (("待做", "todo", 15), ("做完了", "done", 8), ("先放一放的", "dropped", 8)):
             xs = [s_ for s_ in steps if s_["status"] == status][:n]
             if xs:
-                L.append(label + "：" + "；".join(
-                    f"[{s_['id']}] {s_['title']}（{_md(s_.get('done_at') or s_['created_at'])}"
-                    + (f"，安排在{journey.plan_label(journey.planned_day(s_))}" if journey.planned_day(s_) else "") + "）"
-                    for s_ in xs))
+                L.append(label + "：" + "；".join(loop.card_text(st, s_) for s_ in xs))
         if not L:
             L.append("还没有小步。")
 
@@ -141,21 +138,22 @@ def look_up(st, area: str, query: str = "") -> dict:
         L.append("今天" + ("是偷懒日" if journey.is_resting(st) else "不是偷懒日"))
 
     elif area == "memories":
-        act = st.memories(statuses=("active",), limit=40)
+        act = memory.context_entries(st, st.memories(statuses=("active",), limit=40))
         L += [f"[{m['id']}] {m['text']}（{m['kind']}，{m['created_at'][:10]}）" for m in act] or ["还没有长期记住的事。"]
-        gs = st.memories(statuses=("guess",), limit=8)
+        gs = memory.context_entries(st, st.memories(statuses=("guess",), limit=8))
         if gs:
             L.append("待确认的猜测：" + "；".join(f"[{m['id']}] {m['text']}" for m in gs))
 
     elif area == "notebook":
         nb = st.profile().get("notebook") or {}
-        L.append(nb.get("text") or "笔记本还是空的。")
+        L.append(memory.without_forgotten(nb.get("text"), nb.get("day") or nb.get("updated_at"), memory.forgotten(st)) or "笔记本还是空的。")
         if nb.get("updated_at"):
             L.append(f"（{nb['updated_at'][:16].replace('T', ' ')} 由{'TA 自己' if nb.get('by') == 'user' else '你'}改过）")
 
     elif area == "digests":
         for d in st.digests(7):
-            L.append(f"{d['day']}：{d['summary']}")
+            if d["summary"]:
+                L.append(f"{d['day']}：{d['summary']}")
         if not L:
             L.append("还没有夜里的小结。")
 
@@ -183,8 +181,13 @@ def look_up(st, area: str, query: str = "") -> dict:
               f"夜里整理：{'开着' if p.get('digest_on', True) else '关着'}"]
 
     elif area == "activity":
+        gone = memory.forgotten(st)
         for a in st.activity(30):
-            L.append(f"{a['at'][5:16].replace('T', ' ')} {a['text']}")
+            if a["kind"] == "memory" and a["text"].startswith(("按你说的忘掉了", "你说不对，删掉了")):
+                continue
+            text = memory.without_forgotten(a["text"], a["at"], gone)
+            if text:
+                L.append(f"{a['at'][5:16].replace('T', ' ')} {text}")
 
     elif area == "growth":
         g = growth.state(st, consume=False)
@@ -205,7 +208,7 @@ def look_up(st, area: str, query: str = "") -> dict:
         for days in (14, 30):
             f = report.build(st, days, with_letter=False)["facts"]
             L.append(f"最近 {days} 天：瞬间 {f['moments']} 个，完成小步 {f['done']} 个，习惯打卡 {f['checkins']} 次，"
-                     f"偷懒 {f['rest']} 天，经验 +{f['xp']}")
+                     f"到达站点 {f['reached']} 个，偷懒 {f['rest']} 天，经验 +{f['xp']}")
         L.append("完整的蜕变报告在蜕变计划页愿望卡底下的「蜕变报告」里。")
 
     elif area == "academy":

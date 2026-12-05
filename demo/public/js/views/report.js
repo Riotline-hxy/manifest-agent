@@ -50,6 +50,7 @@ function draw(root, r) {
           <div class="rh-nums">
             <div>${tile("camera", "var(--c-pink)", 34)}<span class="num" data-c="${r.facts.moments}">0</span><small>瞬间</small></div>
             <div>${tile("flag", "var(--c-orange)", 34)}<span class="num" data-c="${r.facts.done}">0</span><small>小步</small></div>
+            ${r.facts.reached ? `<div>${tile("flag", "var(--accent)", 34)}<span class="num" data-c="${r.facts.reached}">0</span><small>站点</small></div>` : ""}
             <div>${tile("bolt", "var(--accent)", 34)}<span class="num" data-c="${r.xp}">0</span><small>经验</small></div>
           </div>
           ${r.empty ? "" : `<button class="btn btn-main btn-lg" data-play>${icon("play")}播放回顾</button>`}

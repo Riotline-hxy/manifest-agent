@@ -5,7 +5,7 @@ the only source of the user id.
 """
 from __future__ import annotations
 
-from core import academy, acts, admin, portrait, auth, digest, flows, metrics, photos, webpush, growth, journey, kickstart, llm, onboarding, report, scenes, scheduler, tasks, town, trial
+from core import academy, acts, admin, portrait, auth, digest, flows, metrics, photos, webpush, growth, journey, kickstart, llm, loop, loop_flow, onboarding, report, scenes, scheduler, tasks, town, trial
 from core import memory as mem
 from core.store import Store
 from core.util import clip, day_key, iso
@@ -262,7 +262,9 @@ def onboard(h, u, b, q):
             if text:
                 st.add_memory(text, "identity", "confirmed")
         if first:
-            st.add_step(first, why=clip(str(carry.get("why") or ""), 60), wish=p.get("intent_primary") or "")
+            w = journey.current(st)
+            st.add_step(first, why=clip(str(carry.get("why") or ""), 60), wish=w["title"] if w else "",
+                        wish_id=w["id"] if w else "")
             st.log("plan", "体验时定下的一小步：" + first)
             st.add_msg("assistant", f"我是{p['agent_name']}，刚才我们聊过的我都记着。你想靠近「{p['intent_primary']}」，"
                                     f"今天就先做「{first}」。做完了跟我说一声，没做成也来说说，我们再调。", {"onboarding": True})
@@ -433,32 +435,34 @@ def step(h, u, b, q):
             except ValueError as e:
                 raise ApiError(400, str(e))
             wid = str(b.get("wish_id") or "")
-            if wid and not journey.get_wish(st, wid):
-                raise ApiError(404, "没有这个愿望")
-            st.add_step(title, why=str(b.get("why") or ""), wish=st.profile().get("intent_primary") or "",
-                        wish_id=wid, scheduled_day=day)
-            st.log("plan", "你加了一小步：" + title)
-        elif act == "schedule":
             try:
-                day = journey.schedule_day(b.get("day"))
+                loop.add_card(st, title, wid, loop.current_station(st, wid), day=day, why=str(b.get("why") or ""))
             except ValueError as e:
                 raise ApiError(400, str(e))
-            s = st.schedule_step(str(b.get("id") or ""), day)
-            if not s:
-                raise ApiError(404, "这一步不在待办里")
-            st.log("plan", (f"把「{s['title']}」安排到 {int(day[5:7])}月{int(day[8:10])}日" if day else f"「{s['title']}」先不安排日子"))
-        elif act == "done":
-            s = st.complete_step(str(b.get("id") or ""))
-            if not s:
-                raise ApiError(404, "这一步不在待办里")
-            result["xp"] = growth.award(st, "action", ref="step:" + s["id"], note="完成：" + s["title"])
-            st.log("plan", "完成了：" + s["title"])
-            result["cleared"] = journey.steps_cleared(st, s)   # 这个愿望的小步都做完了：前端弹一张鼓励
-        elif act in ("todo", "drop"):
-            s = st.set_step(str(b.get("id") or ""), "todo" if act == "todo" else "dropped")
-            if not s:
-                raise ApiError(404, "没有这一步")
-            st.log("plan", ("放回待办：" if act == "todo" else "先放一放：") + s["title"])
+        elif act in ("schedule", "done", "todo", "drop"):
+            cid = str(b.get("id") or "")
+            try:
+                with st.tx():
+                    c = loop.get_card(st, cid)
+                    if not c:
+                        raise ValueError("没有这一步")
+                    if act == "schedule":
+                        day = journey.schedule_day(b.get("day"))
+                        loop.place(st, cid, day) if day else loop.unplace(st, cid)
+                    elif act == "done":
+                        s = loop.done(st, cid)
+                        result["xp"] = loop.completion_xp(st, s)
+                        if c["status"] == "todo":
+                            result["cleared"] = journey.steps_cleared(st, s)
+                    elif act == "drop":
+                        loop.remove(st, cid)
+                    elif c["status"] == "dropped":
+                        st.set_step(cid, "todo")
+                        loop.unplace(st, cid)
+                    else:
+                        loop.done(st, cid, undo=True)
+            except ValueError as e:
+                raise ApiError(400, str(e))
         else:
             raise ApiError(400, "未知操作")
         return 200, {**result, **bootstrap(st)}
@@ -499,10 +503,7 @@ def habit_api(h, u, b, q):
                 out["habit"] = journey.add_habit(st, str(b.get("wish_id") or ""), str(b.get("title") or ""),
                                                  str(b.get("freq") or "daily"), b.get("per_week") or 3)
             elif act in ("check", "uncheck"):
-                day = journey._valid_day(b.get("day"))    # 奖励按「习惯 + 这一天」只算一次：用校验过的日期，不用请求里原样的字符串
-                hb, created = journey.check_habit(st, str(b.get("id") or ""), day, undo=act == "uncheck")
-                if created:
-                    out["xp"] = growth.award(st, "action", ref=f"habit:{hb['id']}:{day}", note="打卡：" + hb["title"])
+                _, out["xp"] = loop.check_habit(st, str(b.get("id") or ""), b.get("day"), undo=act == "uncheck")
             elif act in ("skip", "unskip"):
                 journey.skip_habit(st, str(b.get("id") or ""), undo=act == "unskip")
             elif act == "ease":
@@ -531,7 +532,7 @@ def milestone_api(h, u, b, q):
     with Store(u["id"]) as st:
         try:
             if act == "add":
-                out["milestone"] = journey.add_milestone(st, str(b.get("wish_id") or ""), str(b.get("title") or ""), b.get("due_day"))
+                out["milestone"] = journey.add_milestone(st, str(b.get("wish_id") or ""), str(b.get("title") or ""), b.get("due_day"), b.get("evidence"))
             elif act in ("done", "todo", "edit", "delete"):
                 patch = dict(b)
                 if act in ("done", "todo"):
@@ -669,46 +670,126 @@ def scene_discard(h, u, b, q):
     with Store(u["id"]) as st:
         rid = str(b.get("run_id") or "")
         scenes.discard(st, rid)
-        if (st.profile().get("flow_end") or {}).get("run") == rid:
-            st.set_profile({"flow_end": {}})     # 算好的结尾（小纸条、调整方案）也不留
         return 200, {"ok": True}
 
 
-FLOW_LLM = {"step", "finish"}
-
-
 def flow_api(h, u, b, q):
-    """显化你的愿望 / 调整现有计划（core/flows.py）：开始 / 一步（调模型）/ 答完 / 保存。问题都在前端。"""
-    act = str(b.get("action") or "")
-    if act in FLOW_LLM:
-        key = "flow:" + u["id"]
-        if auth.too_many(key, 60):
-            raise ApiError(429, "点得有点快，歇一会儿再试")
-        auth.note_fail(key)
+    act = b.get("action")
     rid = str(b.get("run_id") or "")
     with Store(u["id"]) as st:
         try:
-            if act == "start":
-                return 200, flows.start(st, str(b.get("scene") or ""), str(b.get("wish_id") or ""))
-            if act == "step":
-                return 200, flows.step(st, rid, str(b.get("kind") or ""), b.get("answers") if isinstance(b.get("answers"), dict) else {},
-                                       str(b.get("text") or ""))
+            if act == "draft":
+                key = "flow:" + u["id"]
+                if auth.too_many(key, 60):
+                    raise ApiError(429, "点得有点快，歇一会儿再试")
+                auth.note_fail(key)
+                return 200, flows.draft(st, str(b.get("scene") or ""), b.get("answers"), rid, b.get("revision"))
             if act == "finish":
-                first = (st.get_scene(rid) or {}).get("status") == "open"
-                out = flows.finish(st, rid, b.get("answers") if isinstance(b.get("answers"), dict) else {})
-                if first:     # 练习经验答完就给，存不存都算；在结尾改了答案再答完，不重复给
-                    run = st.get_scene(rid)
-                    out["xp"] = growth.award(st, "practice", ref="scene:" + rid, note="完成练习：" + scenes.SCENES[run["scene"]]["title"])
-                    out["state"] = bootstrap(st)
-                return 200, out
-            if act == "save":
-                keys = [str(k) for k in b.get("keys") or [] if isinstance(k, str)][:6] if isinstance(b.get("keys"), list) else []
-                out = flows.save(st, rid, keys)
-                return 200, {**out, "state": bootstrap(st)}
+                xp = flows.finish(st, rid, b.get("memory_text", ""), b.get("memory_kind", "event"))
+                return 200, {"xp": xp, "state": bootstrap(st)}
+            if act == "discard":
+                st.c.execute("DELETE FROM scene_run WHERE id=? AND status='draft'", (rid,))
+                return 200, {"ok": True}
         except KeyError:
             raise ApiError(404, "这次的练习找不到了")
         except ValueError as e:
             raise ApiError(400, str(e))
+        raise ApiError(400, "未知操作")
+
+
+def loop_get(h, u, b, q):
+    """时间表翻到别的周：GET /api/loop?week=2026-12-07。"""
+    with Store(u["id"]) as st:
+        try:
+            return 200, loop.board(st, (q.get("week") or [""])[0] or None)
+        except ValueError:
+            raise ApiError(400, "日期不对")
+
+
+def loop_api(h, u, b, q):
+    """成长闭环（core/loop.py）：北极星、行动卡（加 / 改 / 拖进时间表 / 放回 / 复制 / 再来一张 / 删 / 做完）、帮我安排、周回顾。
+    每次回 bootstrap + 当前看的那一周（week）。"""
+    act = str(b.get("action") or "")
+    cid = str(b.get("id") or "")
+    with Store(u["id"]) as st:
+        out = {}
+        try:
+            if act == "star":
+                loop.set_north_star(st, str(b.get("text") or ""), b.get("why") if isinstance(b.get("why"), str) else None)
+            elif act == "add":
+                out["cards"] = loop.add_card(st, str(b.get("title") or ""), str(b.get("wish_id") or ""), str(b.get("milestone_id") or ""),
+                                             b.get("minutes"), str(b.get("starter") or ""), b.get("count") or 1, bool(b.get("weekly")),
+                                             str(b.get("day") or ""), str(b.get("start") or ""))
+            elif act == "edit":
+                out["card"] = loop.edit_card(st, cid, b.get("patch") if isinstance(b.get("patch"), dict) else {})
+            elif act == "place":
+                out["card"] = loop.place(st, cid, str(b.get("day") or ""), str(b.get("start") or ""), str(b.get("until") or ""))
+            elif act == "unplace":
+                out["card"] = loop.unplace(st, cid)
+            elif act == "copy":
+                out["copied"] = loop.copy_to(st, cid, [str(d) for d in (b.get("days") or [])][:7])
+            elif act == "dup":
+                out["card"] = loop.duplicate(st, cid)
+            elif act == "remove":
+                out["card"] = loop.remove(st, cid)
+            elif act == "stop_habit":
+                out.update(loop.stop_habit(st, cid))
+            elif act in ("done", "undone"):
+                with st.tx():
+                    c = loop.done(st, cid, undo=act == "undone")
+                    out["card"] = c
+                    if act == "done":
+                        out["xp"] = loop.completion_xp(st, c)
+            elif act == "arrange":
+                out["placed"] = loop.arrange(st, str(b.get("week") or "") or None)
+            elif act == "unarrange":
+                out["unplaced"] = loop.unarrange(st, [str(x) for x in (b.get("ids") or [])][:60])
+            elif act == "week_apply":    # 回顾完，照勾过的方案排这一周
+                out["applied"] = loop.apply_week(st, b)
+            elif act == "review":
+                out["review_saved"] = loop.save_review(st, str(b.get("choice") or ""), str(b.get("note") or ""),
+                                                       [str(x) for x in (b.get("ease") or [])][:10])
+            elif act == "milestone":
+                with st.tx():
+                    m = journey.edit_milestone(st, cid, {"status": "done" if b.get("done") else "todo"})
+                    if not m:
+                        raise ApiError(404, "没有这个里程碑")
+                    if b.get("done"):
+                        out["xp"] = growth.award(st, "action", ref="ms:" + m["id"], note="到达：" + m["title"])
+            else:
+                raise ApiError(400, "未知操作")
+        except ValueError as e:
+            raise ApiError(400, str(e))
+        week = (str(b.get("week") or "") or None) if act != "week_apply" else None
+        try:
+            board = loop.board(st, week)
+        except ValueError:
+            board = loop.board(st)
+        return 200, {**out, **bootstrap(st), "loop_view": board}
+
+
+def loopflow_api(h, u, b, q):
+    """建档 / 重新规划的对话（core/loop_flow.py）：gen 调一次模型出候选；save 一次存好五层。"""
+    act = str(b.get("action") or "")
+    with Store(u["id"]) as st:
+        if act == "gen":
+            key = "loopflow:" + u["id"]
+            if auth.too_many(key, 60):
+                raise ApiError(429, "点得有点快，歇一会儿再试")
+            auth.note_fail(key)
+            try:
+                return 200, loop_flow.gen(st, str(b.get("stage") or ""), b.get("ctx") if isinstance(b.get("ctx"), dict) else {})
+            except ValueError as e:
+                raise ApiError(400, str(e))
+            except RuntimeError as e:
+                raise ApiError(503, str(e))
+        if act == "save":
+            try:
+                out = loop_flow.save(st, b)
+            except ValueError as e:
+                raise ApiError(400, str(e))
+            out["xp"] = growth.award(st, "practice", ref="loopflow:" + day_key(), note="和小光一起定好了成长计划")
+            return 200, {**out, **bootstrap(st)}
         raise ApiError(400, "未知操作")
 
 
@@ -1003,6 +1084,9 @@ ROUTES = {
     ("POST", "/api/scene/save"): (scene_save, True),
     ("POST", "/api/scene/discard"): (scene_discard, True),
     ("POST", "/api/flow"): (flow_api, True),
+    ("GET", "/api/loop"): (loop_get, True),
+    ("POST", "/api/loop"): (loop_api, True),
+    ("POST", "/api/loopflow"): (loopflow_api, True),
     ("GET", "/api/kick"): (kick_home, True),
     ("POST", "/api/kick"): (kick_api, True),
     ("POST", "/api/proactive/now"): (proactive_now, True),

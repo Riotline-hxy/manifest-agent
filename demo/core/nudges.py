@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from datetime import date, timedelta
 
-from . import journey
+from . import journey, loop
 from .util import clip, now, parse_iso
 
 
@@ -72,36 +72,36 @@ def attention(st, ref=None, limit: int = 6) -> list[dict]:
 
     days_left = 7 - today.weekday()          # 含今天
     for h in hs:
-        if h["skipped"]:
+        if h["skipped"] or not h["week_need"]:
             continue
         streak = _streak(h["days"], today)
-        if h["freq"] == "daily":
+        if h["freq"] == "daily" and h["week_need"] == 7:
             if not h["today"] and ref.hour >= 17:
                 add(2, "habit_today", f"今天还没打卡「{h['title']}」（每天）" + (f"，已经连着 {streak} 天了" if streak >= 2 else ""),
                     "问一句今天做了没：做了就帮 TA 打卡，太累就问要不要今天先跳过")
             elif streak >= 3:
                 add(1, "streak", f"「{h['title']}」已经连着 {streak} 天了", "真心夸一句，说具体")
             continue
-        left = h["need"] - h["week"]
+        left = h["week_need"] - h["week"]
         if left <= 0:
-            add(1, "habit_week_done", f"「{h['title']}」这周的 {h['need']} 次已经做满了", "夸一句")
+            add(1, "habit_week_done", f"「{h['title']}」这周的 {h['week_need']} 次已经做满了", "夸一句")
         elif left > days_left:
-            add(2, "habit_behind", f"「{h['title']}」每周 {h['need']} 次，这周做了 {h['week']} 次，只剩 {days_left} 天，做满有点难了",
+            add(2, "habit_behind", f"「{h['title']}」这周计划 {h['week_need']} 次，做了 {h['week']} 次，只剩 {days_left} 天，做满有点难了",
                 "别催；问要不要这周先少做一次，或者把频率调低一点")
         elif today.weekday() >= 3 and not h["today"]:
-            add(2, "habit_week", f"「{h['title']}」这周做了 {h['week']}/{h['need']} 次，还剩 {days_left} 天",
+            add(2, "habit_week", f"「{h['title']}」这周做了 {h['week']}/{h['week_need']} 次，还剩 {days_left} 天",
                 "轻轻问一句今天要不要做一次")
 
-    first = ws[0]["id"] if ws else ""
-    for w in ws:   # 一段小步走完了，还没想下一步：小光可以主动问一句（不催）
-        mine = [x for x in st.steps(200) if (x.get("wish_id") or first) == w["id"] and x["status"] in ("todo", "done")]
-        if mine and not any(x["status"] == "todo" for x in mine):
-            add(1, "steps_cleared", f"愿望「{w['title']}」的 {len(mine)} 个小步都做完了，还没有下一步",
+    pending = loop.active_steps(st)
+    for w in ws:
+        if any(c["wish_id"] == w["id"] for c in pending):
+            continue
+        count = st.c.execute("SELECT COUNT(*) FROM step WHERE status='done' AND wish_id=?", (w["id"],)).fetchone()[0]
+        if count:
+            add(1, "steps_cleared", f"愿望「{w['title']}」的 {count} 个小步都做完了，还没有下一步",
                 "聊到这个愿望时夸一句，问一次要不要一起想想接下来的一两个小步；TA 说之后再说，这几天就别再提")
 
-    for s_ in st.steps(60):
-        if s_["status"] != "todo" or (s_.get("wish_id") and s_["wish_id"] not in live):
-            continue
+    for s_ in pending[:60]:
         plan = journey.planned_day(s_, today.isoformat())
         if plan == today.isoformat():
             add(2, "planned_today", f"小步「{clip(s_['title'], 20)}」是 TA 自己安排在今天的",

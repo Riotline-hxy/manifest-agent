@@ -34,7 +34,7 @@ CATEGORIES = {
               "words": ["开心", "完成", "尝试", "休息", "喜欢", "第一次"]},
 }
 
-MAX_ACTIVE = 6
+MAX_ACTIVE = 50          # v4：规划里不限愿望个数（只防误操作）
 DEFAULT_SPAN = 30           # 没设计划日期时（比如建档自动生成的愿望），默认定下后 30 天
 MAX_HABITS = 8
 
@@ -361,7 +361,7 @@ def _week_start(d: date) -> date:
 
 def habits(st, wish_id: str | None = None, since: str | None = None, include_archived: bool = False) -> list[dict]:
     q, a = "SELECT * FROM habit WHERE 1=1" + ("" if include_archived else
-                                              " AND archived=0 AND wish_id IN (SELECT id FROM wish WHERE archived=0)"), []
+                                              " AND archived=0 AND (wish_id='' OR wish_id IN (SELECT id FROM wish WHERE archived=0))"), []   # v4：每周的日程可以不属于愿望
     if wish_id:
         q += " AND wish_id=?"; a.append(wish_id)
     today = now().date()
@@ -373,7 +373,15 @@ def habits(st, wish_id: str | None = None, since: str | None = None, include_arc
         h["days"] = [x[0] for x in st.c.execute(
             "SELECT day FROM habit_log WHERE habit_id=? AND day>=? ORDER BY day", (h["id"], since))]
         h["need"] = 7 if h["freq"] == "daily" else max(1, min(6, int(h["per_week"] or 1)))
-        h["week"] = sum(1 for d in h["days"] if d >= wk)
+        cards = st.c.execute("SELECT status FROM step WHERE habit_id=? AND week=?", (h["id"], wk)).fetchall()
+        h["week_need"] = sum(r["status"] in ("todo", "done") for r in cards) if cards else h["need"]
+        from . import loop
+
+        completed = [dict(row) for row in st.c.execute("SELECT * FROM step WHERE habit_id=? AND status='done'", (h["id"],))]
+        dates = [loop.completion_day(c) for c in completed]
+        action_days = [d for d in dates if wk <= d <= today.isoformat()]
+        log_days = {d for d in h["days"] if wk <= d <= today.isoformat()}
+        h["week"] = len(action_days) + len(log_days - set(action_days))
         h["today"] = today.isoformat() in h["days"]
         h["skips"] = [x[0] for x in st.c.execute(
             "SELECT day FROM habit_skip WHERE habit_id=? AND day>=? ORDER BY day", (h["id"], since))]
@@ -389,7 +397,7 @@ def freq_text(h: dict) -> str:
 
 
 def add_habit(st, wish_id: str, title: str, freq: str = "daily", per_week=3) -> dict:
-    if not get_wish(st, wish_id):
+    if wish_id and not get_wish(st, wish_id):
         raise ValueError("没有这个愿望")
     title = clip((title or "").strip(), 30)
     if not title:
@@ -492,7 +500,7 @@ def milestones(st, wish_id: str | None = None) -> list[dict]:
     if wish_id:
         q += " WHERE wish_id=?"; a.append(wish_id)
     rows = [dict(r) for r in st.c.execute(q, a)]
-    rows.sort(key=lambda m: (m["due_day"] or "9999", m["created_at"]))
+    rows.sort(key=lambda m: (m["position"] is None, m["position"] or 0, m["due_day"] or "9999", m["created_at"], m["id"]))
     return rows
 
 
@@ -505,7 +513,7 @@ def _due(day) -> str:
         raise ValueError("日期不对")
 
 
-def add_milestone(st, wish_id: str, title: str, due_day: str | None = None) -> dict:
+def add_milestone(st, wish_id: str, title: str, due_day: str | None = None, evidence: str = "") -> dict:
     if not get_wish(st, wish_id):
         raise ValueError("没有这个愿望")
     title = clip((title or "").strip(), 30)
@@ -513,8 +521,8 @@ def add_milestone(st, wish_id: str, title: str, due_day: str | None = None) -> d
         raise ValueError("写一下这个站点是什么")
     mid = new_id("ms")
     with st.lock:
-        st.c.execute("INSERT INTO milestone(id, wish_id, title, due_day, status, done_at, created_at) VALUES(?,?,?,?,?,?,?)",
-                     (mid, wish_id, title, _due(due_day), "todo", "", iso()))
+        st.c.execute("INSERT INTO milestone(id, wish_id, title, due_day, status, done_at, created_at, evidence) VALUES(?,?,?,?,?,?,?,?)",
+                     (mid, wish_id, title, _due(due_day), "todo", "", iso(), clip(str(evidence or "").strip(), 80)))
     st.log("plan", f"定了一个里程碑：{title}")
     return dict(st.c.execute("SELECT * FROM milestone WHERE id=?", (mid,)).fetchone())
 
@@ -525,14 +533,17 @@ def edit_milestone(st, mid: str, patch: dict) -> dict | None:
         return None
     if patch.get("delete"):
         with st.lock:
+            st.c.execute("UPDATE step SET milestone_id='' WHERE milestone_id=? AND status='todo'", (mid,))
             st.c.execute("DELETE FROM milestone WHERE id=?", (mid,))
         return dict(r)
     fields = {}
     if patch.get("title"):
         fields["title"] = clip(str(patch["title"]).strip(), 30)
+    if "evidence" in patch:
+        fields["evidence"] = clip(str(patch["evidence"] or "").strip(), 80)
     if "due_day" in patch:
         fields["due_day"] = _due(patch["due_day"])
-    if patch.get("status") in ("todo", "done"):
+    if patch.get("status") in ("todo", "done") and patch["status"] != r["status"]:
         fields["status"] = patch["status"]
         fields["done_at"] = iso() if patch["status"] == "done" else ""
     if fields:
@@ -551,10 +562,12 @@ def _norm(t: str) -> str:
 
 def existing_titles(st, wish_id: str) -> dict:
     """路径上已经有的东西（用于去重）。"""
+    from . import loop
+
     return {
         "milestones": [m["title"] for m in milestones(st, wish_id)],
         "habits": [h["title"] for h in habits(st, wish_id)],
-        "steps": [r[0] for r in st.c.execute("SELECT title FROM step WHERE wish_id=? AND status='todo'", (wish_id,))],
+        "steps": [c["title"] for c in loop.active_steps(st) if c["wish_id"] == wish_id],
     }
 
 
@@ -582,30 +595,34 @@ def drop_dups(st, wish_id: str, plan: dict) -> tuple[dict, list[str]]:
 
 def apply_plan(st, wish_id: str, plan: dict) -> dict:
     """用户在对话卡片上勾选后才调用；每一项都走和手动添加一样的校验。"""
-    w = get_wish(st, wish_id)
-    if not w:
-        raise ValueError("没有这个愿望")
-    made = {"milestones": [], "habits": [], "steps": []}
-    today = now().date()
-    plan, _ = drop_dups(st, wish_id, plan)
-    for m in (plan.get("milestones") or [])[:5]:
-        due = m.get("due_day") or ""
-        if not due and m.get("due_in_days"):
-            try:
-                due = (today + timedelta(days=max(1, min(1800, int(m["due_in_days"]))))).isoformat()
-            except (TypeError, ValueError):
-                due = ""
-        if str(m.get("title") or "").strip():
-            made["milestones"].append(add_milestone(st, wish_id, str(m["title"]), due))
-    for h in (plan.get("habits") or [])[:4]:
-        if str(h.get("title") or "").strip():
-            made["habits"].append(add_habit(st, wish_id, str(h["title"]), str(h.get("freq") or "daily"), h.get("per_week") or 3))
-    for s_ in (plan.get("steps") or [])[:5]:
-        title = clip(str(s_.get("title") or "").strip(), 40)
-        if title:
-            made["steps"].append(st.add_step(title, why=str(s_.get("why") or ""), wish=w["title"], wish_id=wish_id))
-    st.log("plan", f"和小光一起规划了「{w['title']}」")
-    return made
+    from . import loop
+
+    with st.tx():
+        w = get_wish(st, wish_id)
+        if not w or w["archived"]:
+            raise ValueError("没有这个愿望")
+        made = {"milestones": [], "habits": [], "steps": []}
+        today = now().date()
+        plan, _ = drop_dups(st, wish_id, plan)
+        for m in (plan.get("milestones") or [])[:5]:
+            due = m.get("due_day") or ""
+            if not due and m.get("due_in_days"):
+                try:
+                    due = (today + timedelta(days=max(1, min(1800, int(m["due_in_days"]))))).isoformat()
+                except (TypeError, ValueError):
+                    due = ""
+            if str(m.get("title") or "").strip():
+                made["milestones"].append(add_milestone(st, wish_id, str(m["title"]), due))
+        for h in (plan.get("habits") or [])[:4]:
+            if str(h.get("title") or "").strip():
+                made["habits"].append(add_habit(st, wish_id, str(h["title"]), str(h.get("freq") or "daily"), h.get("per_week") or 3))
+        station = loop.current_station(st, wish_id)
+        for s_ in (plan.get("steps") or [])[:5]:
+            title = clip(str(s_.get("title") or "").strip(), 40)
+            if title:
+                made["steps"].extend(loop.add_card(st, title, wish_id, station, why=str(s_.get("why") or "")))
+        st.log("plan", f"和小光一起规划了「{w['title']}」")
+        return made
 
 
 def path_text(st, w: dict) -> str:
@@ -614,7 +631,8 @@ def path_text(st, w: dict) -> str:
     for m in milestones(st, w["id"]):
         lines.append(f"  - 里程碑 [{m['id']}] {'✓' if m['status'] == 'done' else '·'} {m['title']}" + (f"（{m['due_day']}）" if m["due_day"] else ""))
     for h in habits(st, w["id"]):
-        lines.append(f"  - 习惯 [{h['id']}] {h['title']}，{h['freq_text']}，本周 {h['week']}/{h['need']}" + ("，今天已打卡" if h["today"] else ""))
+        current = f"本周 {h['week']}/{h['week_need']}" if h["week_need"] else "本周暂停"
+        lines.append(f"  - 习惯 [{h['id']}] {h['title']}，常规{h['freq_text']}，{current}" + ("，今天已打卡" if h["today"] else ""))
     return "\n".join(lines)
 
 
@@ -803,6 +821,24 @@ def edit_item(st, kind: str, ref: str, patch: dict, action: str = "") -> dict:
                            day=patch.get("day") or None, source="chat")
             return {"ok": True, "kind": kind, "id": m["id"], "title": clip(m["text"], 30), "wish_title": w["title"] if w else "",
                     "changed": [f"留成了一个瞬间（{_md(m['day'])}）" + (f"，挂在「{w['title']}」下" if w else "")], "new_moment": True}
+        if kind == "step":     # v4：一张日程卡，可以不属于任何愿望（TA 只是想排个「下午看书」）
+            from . import loop
+            title = clip(title, 40)
+            if not title:
+                raise ValueError("写一下要做什么")
+            w = _pick(wishes(st), str(patch["wish"])) if patch.get("wish") else None
+            if patch.get("wish") and not w:
+                return {"ok": False, "error": "没找到这个愿望", "have": [x["title"] for x in wishes(st)]}
+            wid = w["id"] if w else ""
+            day = schedule_day(_when(patch) or (day_key() if patch.get("at") else ""))
+            with st.tx():
+                c = loop.add_card(st, title, wid, loop.current_station(st, wid), patch.get("minutes") or 30,
+                                  why=str(patch.get("why") or ""))[0]
+                if day:
+                    c = loop.place(st, c["id"], day, str(patch.get("at") or ""), "24:00" if patch.get("at") else "")
+            when = f"{_md(day)} {c['start_at']}" if day else ""
+            return {"ok": True, "kind": kind, "id": c["id"], "title": c["title"], "wish_title": w["title"] if w else "",
+                    "changed": [f"放进了日程表，{when}" if when else "放进了待安排"]}
         w = _wish_for(st, str(patch.get("wish") or ""))
         if not w:
             return {"ok": False, "error": "没找到要放进的愿望", "have": [x["title"] for x in wishes(st)]}
@@ -816,15 +852,6 @@ def edit_item(st, kind: str, ref: str, patch: dict, action: str = "") -> dict:
             h = add_habit(st, w["id"], title, str(patch.get("freq") or "daily"), patch.get("per_week") or 3)
             return {"ok": True, "kind": kind, "id": h["id"], "title": h["title"], "wish_title": w["title"],
                     "changed": [f"加进了「{w['title']}」，{h['freq_text']}"]}
-        if kind == "step":
-            title = clip(title, 40)
-            if not title:
-                raise ValueError("写一下这一步是什么")
-            day = schedule_day(_when(patch) or "")
-            s_ = st.add_step(title, why=str(patch.get("why") or ""), wish=w["title"], wish_id=w["id"], scheduled_day=day)
-            st.log("plan", "加了一小步：" + title)
-            return {"ok": True, "kind": kind, "id": s_["id"], "title": s_["title"], "wish_title": w["title"],
-                    "changed": [f"加进了「{w['title']}」的小步" + (f"，安排在 {_md(day)}" if day else "")]}
         raise ValueError("不认识要加的东西")
 
     # ---- 愿望 ----
@@ -929,35 +956,37 @@ def edit_item(st, kind: str, ref: str, patch: dict, action: str = "") -> dict:
 
     # ---- 小步 ----
     if kind == "step":
-        rows = [dict(r) for r in st.c.execute("SELECT * FROM step WHERE status IN ('todo','dropped') ORDER BY created_at DESC LIMIT 200")]
+        from . import loop
+
+        rows = loop.active_steps(st)
         if action == "restore":
-            rows = [r for r in rows if r["status"] == "dropped"]
+            rows = [dict(r) for r in st.c.execute(f"SELECT * FROM step WHERE status='dropped' AND {loop.LIVE_CARD}")]
         if len(_alike(rows, ref)) > 1:
             return _unclear(_alike(rows, ref))
         s_ = _pick(rows, ref)
         if not s_:
-            return {"ok": False, "error": "没找到这一步", "have": [x["title"] for x in rows if x["status"] == "todo"][:8]}
-        if action == "remove":
-            with st.lock:
-                st.c.execute("DELETE FROM step WHERE id=?", (s_["id"],))
-            st.log("plan", "删掉了一小步：" + s_["title"])
-            return _done(kind, s_, ["删掉了"])
-        fields = {}
-        if action == "restore":
-            fields["status"] = "todo"; changed.append("放回待做")
-        if patch.get("title") and patch["title"] != s_["title"]:
-            fields["title"] = clip(str(patch["title"]).strip(), 40); changed.append(f"改成「{fields['title']}」")
-        if patch.get("status") in ("todo", "dropped") and patch["status"] != s_["status"] and "status" not in fields:
-            fields["status"] = patch["status"]; changed.append("先放一放" if patch["status"] == "dropped" else "放回待做")
-        if any(patch.get(k) not in (None, "", 0) for k in ("due_day", "due_in_days", "shift_days")):
-            # 小步的日期 = 安排到哪天（日历上那一格）；在原来安排的那天上挪，没安排过就从今天算
-            day = schedule_day(_when(patch, planned_day(s_) or day_key()))
-            if day != (s_.get("scheduled_day") or ""):
-                fields["scheduled_day"] = day; fields["rest_from"] = ""
-                changed.append(f"安排到 {_md(day)}")
-        if fields:
-            with st.lock:
-                st.c.execute("UPDATE step SET " + ",".join(f"{k}=?" for k in fields) + " WHERE id=?", (*fields.values(), s_["id"]))
+            return {"ok": False, "error": "没找到这一步", "have": [x["title"] for x in rows[:8]]}
+        cid = s_["id"]
+        if action == "remove" or patch.get("status") == "dropped":
+            loop.remove(st, cid)
+            return _done(kind, s_, ["先放一放"])
+        fields = {k: patch[k] for k in ("title", "minutes", "starter") if patch.get(k) is not None}
+        wants_date = any(patch.get(k) not in (None, "", 0) for k in ("due_day", "due_in_days", "shift_days", "at"))
+        with st.tx():
+            if action == "restore":
+                st.set_step(cid, "todo")
+                loop.unplace(st, cid)
+                changed.append("放回待做")
+            if wants_date:
+                day = schedule_day(_when(patch, planned_day(s_) or day_key()) or planned_day(s_) or day_key())
+                loop.unplace(st, cid)
+            if fields:
+                loop.edit_card(st, cid, fields)
+                changed.append("更新了任务内容")
+            if wants_date:
+                at = str(patch.get("at") or s_["start_at"] or "")
+                c = loop.place(st, cid, day, at, "24:00" if at else "")
+                changed.append(f"安排到 {_md(day)} {c['start_at']}")
         return _done(kind, s_, changed, patch)
 
     # ---- 轨迹上的瞬间 ----
@@ -1028,42 +1057,49 @@ def todo_by_plan(rows: list[dict], today: str | None = None) -> list[dict]:
 
 
 def rest_postpone(st) -> int:
-    """设偷懒日：今天安排的、还没做的小步挪到明天，记下是从今天挪过去的。返回挪了几件。"""
+    from . import loop
+
     today = day_key()
     tomorrow = (date.fromisoformat(today) + timedelta(days=1)).isoformat()
-    with st.lock:
-        return st.c.execute("UPDATE step SET scheduled_day=?, rest_from=? WHERE status='todo' AND scheduled_day=?",
-                            (tomorrow, today, today)).rowcount
+    with st.tx():
+        cards = sorted((c for c in loop.active_steps(st) if c["scheduled_day"] == today), key=lambda c: c["start_at"] or "")
+        for c in cards:
+            at = c["start_at"] or ""
+            try:
+                loop.place(st, c["id"], tomorrow, at, "24:00" if at else "")
+            except ValueError:
+                loop.unplace(st, c["id"])
+            st.c.execute("UPDATE step SET rest_from=? WHERE id=?", (f"{today}|{at}", c["id"]))
+    return len(cards)
 
 
 def rest_restore(st) -> int:
-    """取消今天的偷懒日：今天挪走、之后没再改过日期的小步挪回今天。返回挪回几件。"""
+    from . import loop
+
     today = day_key()
-    tomorrow = (date.fromisoformat(today) + timedelta(days=1)).isoformat()
-    with st.lock:
-        n = st.c.execute("UPDATE step SET scheduled_day=?, rest_from='' WHERE status='todo' AND rest_from=? AND scheduled_day=?",
-                         (today, today, tomorrow)).rowcount
-        st.c.execute("UPDATE step SET rest_from='' WHERE rest_from=?", (today,))
-    return n
+    with st.tx():
+        rows = st.c.execute("SELECT * FROM step WHERE status='todo' AND (rest_from=? OR rest_from LIKE ?) ORDER BY rest_from,rowid",
+                            (today, today + "|%")).fetchall()
+        for c in rows:
+            _, sep, at = c["rest_from"].partition("|")
+            at = at if sep else c["start_at"] or ""
+            try:
+                loop.place(st, c["id"], today, at, "24:00" if at else "")
+            except ValueError:
+                loop.unplace(st, c["id"])
+    return len(rows)
 
 
 # ---------------------------------------------------------------- 一段小步走完了 ----
 
 def steps_cleared(st, step: dict) -> dict | None:
-    """刚完成的这一步是不是这个愿望最后一个待做的小步。是的话返回这个愿望，前端会弹一张「这一段走完了」，
-    小光也会问要不要一起想想下一步。没挂愿望的小步算在第一个愿望下（和计划页、面板一致）。"""
-    ws = wishes(st)
-    if not ws:
+    from . import loop
+
+    wid = step.get("wish_id")
+    w = get_wish(st, wid) if wid else None
+    if not w or w["archived"] or any(c["wish_id"] == wid for c in loop.active_steps(st)):
         return None
-    wid = step.get("wish_id") or ws[0]["id"]
-    w = next((x for x in ws if x["id"] == wid), None)
-    if not w:
-        return None
-    mine = "(wish_id=? OR (? = ? AND (wish_id='' OR wish_id IS NULL)))"
-    args = (wid, wid, ws[0]["id"])
-    if st.c.execute(f"SELECT COUNT(*) FROM step WHERE status='todo' AND {mine}", args).fetchone()[0]:
-        return None
-    done = st.c.execute(f"SELECT COUNT(*) FROM step WHERE status='done' AND {mine}", args).fetchone()[0]
+    done = st.c.execute("SELECT COUNT(*) FROM step WHERE status='done' AND wish_id=?", (wid,)).fetchone()[0]
     return {"wish_id": wid, "title": w["title"], "category": w["category"], "done": done}
 
 

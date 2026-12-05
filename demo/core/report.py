@@ -42,11 +42,18 @@ def build(store: Store, days: int = 14, with_letter: bool = True) -> dict:
     def recent(xs, key):
         return [x for x in xs if (parse_iso(x.get(key)) or since) >= since]
 
-    from . import journey
+    from . import journey, loop
+
+    current = journey.wishes(store)
+    star = loop.north_star(store)
+    direction = star.get("text") or "、".join(w["title"] for w in current)
+    why = star.get("why") or ""
     rest = [r for r in recent(store.records(500), "created_at") if r["type"] == "rest"]
     good = recent(journey.moments(store, limit=500), "created_at")   # 这段时间留下的瞬间（新的在前）
-    done = [s for s in store.steps() if s["status"] == "done"
-            and (parse_iso(s.get("done_at")) or since) >= since]
+    done = [dict(s) for s in store.c.execute(
+        "SELECT * FROM step WHERE status='done' AND coalesce(nullif(completion_day,''),substr(done_at,1,10))>=? "
+        "ORDER BY done_at DESC", (since.date().isoformat(),))]
+    reached = [m for m in journey.milestones(store) if m["status"] == "done" and m["done_at"] and (parse_iso(m["done_at"]) or since) >= since]
     growth_rows = [dict(r) for r in store.c.execute(
         "SELECT * FROM xp WHERE created_at >= ?", (since.isoformat(timespec="seconds"),))]
     xp_sum = sum(int(r["amount"]) for r in growth_rows)
@@ -61,15 +68,14 @@ def build(store: Store, days: int = 14, with_letter: bool = True) -> dict:
         surprise = f"你留下的瞬间里，「{w}」出现得最多。也许它比你以为的更重要。"
     elif rest and done:
         surprise = f"这段时间你给自己放了 {len(rest_days)} 天假，可小步还是完成了 {len(done)} 个。慢下来并没有让你停下。"
-    elif p.get("intent_why") and done:
-        surprise = f"第一天你说，想要它是因为「{clip(p['intent_why'], 24)}」。现在，你已经做了「{clip(done[0]['title'], 18)}」。"
+    elif reached:
+        surprise = f"这段时间，你到达了「{reached[-1]['title']}」。"
     elif good:
         surprise = f"这段时间最早的一个瞬间是「{clip(good[-1]['text'], 24)}」。那时候你可能没想到，会一直留下去。"
 
-    if p.get("intent_primary"):
-        nodes.append({"kind": "start", "label": "起点", "title": p["intent_primary"],
-                      "text": (p.get("intent_why") or "这是你一开始想靠近的东西。"),
-                      "sources": [{"type": "profile", "text": "建档时的回答"}]})
+    if direction:
+        nodes.append({"kind": "start", "label": "现在的方向", "title": direction, "text": why,
+                      "sources": [{"type": "profile", "text": "蜕变计划里的北极星" if star else "蜕变计划里的愿望"}]})
     if good:
         first = good[-1]
         nodes.append({"kind": "moment", "label": "第一个瞬间", "title": clip(first["text"], 40), "photo": first.get("photo") or "",
@@ -83,6 +89,10 @@ def build(store: Store, days: int = 14, with_letter: bool = True) -> dict:
         nodes.append({"kind": "action", "label": "真实做过的事", "title": f"完成了 {len(done)} 个小步",
                       "text": "、".join(clip(s["title"], 16) for s in done[:3]),
                       "sources": [{"type": "step", "id": s["id"], "text": s["title"]} for s in done[:4]]})
+    if reached:
+        nodes.append({"kind": "action", "label": "到达的站点", "title": f"到达了 {len(reached)} 个站点",
+                      "text": "、".join(m["title"] for m in reached[:4]),
+                      "sources": [{"type": "milestone", "id": m["id"], "text": m["title"]} for m in reached]})
     if rest_days:
         nodes.append({"kind": "rest", "label": "慢下来的日子", "title": f"{len(rest_days)} 天",
                       "text": "这些天你好好休息了，所有进度都还在。",
@@ -94,7 +104,8 @@ def build(store: Store, days: int = 14, with_letter: bool = True) -> dict:
 
     facts = {
         "days": days, "name": p.get("nickname") or "", "agent": p.get("agent_name") or "小光",
-        "intent": p.get("intent_primary") or "", "why": p.get("intent_why") or "",
+        "intent": direction, "why": why, "reached": len(reached),
+        "reached_samples": [m["title"] for m in reached[:4]],
         "moments": len(good), "rest": len(rest_days), "done": len(done), "checkins": len(checkins),
         "xp": xp_sum,
         "moment_samples": [clip(r["text"], 30) for r in good[:4]],
@@ -104,11 +115,12 @@ def build(store: Store, days: int = 14, with_letter: bool = True) -> dict:
     }
 
     letter = None
-    if with_letter and (good or done):
+    has_progress = bool(good or done or reached or checkins or rest_days)
+    if with_letter and has_progress:
         out = llm.complete_json([
             {"role": "system", "content": (
                 "你是显化陪伴 agent，要给用户写一段蜕变回顾。只使用给出的事实，不要编造任何事件或数字。"
-                "要求：90–150 字，第二人称，温暖但克制，不用感叹号堆砌；先说一个具体的变化，再引用一个瞬间或完成的小步；"
+                "要求：90–150 字，第二人称，温暖但克制，不用感叹号堆砌；先说一个具体的变化，再引用一个有记录的瞬间、行动或站点；"
                 "最后一句指向下一阶段，但不布置任务；不要用「不是……而是……」这类转折句式。另给一个 ≤12 字的标题。只输出 JSON：{\"title\":\"...\",\"letter\":\"...\"}")},
             {"role": "user", "content": str(facts)},
         ], timeout=30)
@@ -116,9 +128,11 @@ def build(store: Store, days: int = 14, with_letter: bool = True) -> dict:
             letter = {"title": clip(out.get("title") or "", 20), "text": clip(out["letter"], 300)}
 
     if not letter:
-        if good or done:
+        if has_progress:
             rest_in_surprise = bool(surprise and "放了" in surprise)
             body = (f"这 {days} 天里，你留下了 {len(good)} 个瞬间，完成了 {len(done)} 个小步"
+                    + (f"，到达了 {len(reached)} 个站点" if reached else "")
+                    + (f"，习惯打卡 {len(checkins)} 次" if checkins else "")
                     + (f"，也给自己放了 {len(rest_days)} 天假" if rest_days and not rest_in_surprise else "") + "。")
             if surprise:
                 body += surprise
@@ -129,7 +143,7 @@ def build(store: Store, days: int = 14, with_letter: bool = True) -> dict:
 
     days_in = store.counts()["days"]
     return {"period": days, "narrative": letter, "nodes": nodes, "facts": facts,
-            "surprise": surprise, "empty": not (good or done),
+            "surprise": surprise, "empty": not has_progress,
             "ready": days_in >= days, "days_in": days_in,
             "xp": xp_sum,
             "periods": [{"days": d, "ready": days_in >= d, "label": f"{d} 天"} for d in PERIODS]}

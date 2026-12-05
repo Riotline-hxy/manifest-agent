@@ -15,7 +15,6 @@ confirm.
 from __future__ import annotations
 
 import re
-from datetime import timedelta
 
 from . import llm
 from .store import Store
@@ -47,7 +46,7 @@ def extract_and_apply(store: Store, user_text: str, reply_text: str) -> list[dic
     # Lexical hits alone miss paraphrases (「十二点前睡」 vs 「一点才睡」 share no
     # bigram), so the model also sees the most recent memories when deciding
     # whether something is new or an update.
-    related = store.search(user_text, k=6, include_guess=True)
+    related = context_entries(store, store.search(user_text, k=6, include_guess=True))
     seen = {m["id"] for m in related}
     related += [m for m in store.memories(statuses=("active", "guess"), limit=8) if m["id"] not in seen]
     rel_txt = "\n".join(f"- id={m['id']} [{m['kind']}] {m['text']}" for m in related) or "（无）"
@@ -94,12 +93,7 @@ def apply_ops(store: Store, ops: list, allowed_ids: set[str]) -> list[dict]:
 
 
 # ---------------------------------------------------------------- TA 亲手删掉 / 更正过的 ----
-# 「忘掉」「不对」「改一下」要真的生效：记忆那一行删了、改了还不够——同一件事还写在小光的笔记本里（每轮都进提示词），
-# 最近三天的聊天原话里也有，夜里整理还可能从对话里把它再记回来。这里做三件事：
-#   1. scrub_notebook：把笔记本里说这件事的那半句拿掉（TA 删、改的那一下就做）；
-#   2. forgotten：最近 TA 亲手删掉 / 更正过什么（直接读 memory_rev，不另存一份）——对话提示里告诉小光别再提，
-#      夜里整理的提示里告诉模型别再写回去；
-#   3. blocked：夜里整理想新记一条和「TA 删掉的」很像的 → 不记（TA 删掉之后又自己说起的那天除外）。
+# 原始记录与修订历史保留，派生内容和模型读到的上下文遵循用户之后的更正。
 USER_REASONS = ("user_reject", "user_forget", "user_corrected", "user_edit")
 _CLAUSE = re.compile(r"([；;。\n])")
 _HEAD = re.compile(r"^\s*[^：:；;。\n]{1,8}[：:]")        # 「最近的生活：」这样的块名
@@ -118,37 +112,23 @@ def _flat(s: str) -> str:
     return _PUNCT.sub("", s or "")
 
 
-def forgotten(store: Store, days: int = 30, limit: int = 8) -> list[dict]:
-    """最近 TA 亲手删掉（new 为空）或更正（old → new）的记忆，新的在前。
-    后来又有一条几乎一样的记忆（TA 自己加回来了）的不算。"""
-    since = (now() - timedelta(days=days)).isoformat(timespec="seconds")
+def forgotten(store: Store) -> list[dict]:
     q = ",".join("?" * len(USER_REASONS))
-    rows = store.c.execute(f"SELECT old_text, new_text, at FROM memory_rev WHERE reason IN ({q}) AND at>=? "
-                           "ORDER BY at DESC, rowid DESC LIMIT 40", (*USER_REASONS, since)).fetchall()
-    live = [m["text"] for m in store.memories(statuses=("active",), limit=400)]
+    rows = store.c.execute(f"SELECT old_text, new_text, at FROM memory_rev WHERE reason IN ({q}) "
+                           "ORDER BY at DESC, rowid DESC", USER_REASONS)
     out, seen = [], set()
     for r in rows:
         old, new = (r["old_text"] or "").strip(), (r["new_text"] or "").strip()
-        if not old or old in seen or old == new:
-            continue
-        seen.add(old)
-        if any(_dice(old, t) >= 0.75 for t in live if t != new):
-            continue
-        out.append({"old": old, "new": new, "at": r["at"]})
-        if len(out) >= limit:
-            break
+        if old and old != new and old not in seen:
+            seen.add(old)
+            out.append({"old": old, "new": new, "at": r["at"]})
     return out
-
-
-def forgotten_text(items: list[dict]) -> str:
-    return "\n".join(f"- 「{clip(f['old'], 60)}」" + (f" → 现在是「{clip(f['new'], 60)}」" if f["new"] else "（TA 让你忘掉了）")
-                     for f in items)
 
 
 def scrub_text(text: str, old: str) -> str:
     """把一段笔记里说 old 这件事的那半句拿掉（按 ；。和换行分句；「块名：」留着）。"""
     o = _flat(old)
-    if not text or len(o) < 3:
+    if not text or len(o) < 3:     # 一两个字的旧记忆太容易误伤别的句子
         return text
     parts = _CLAUSE.split(text)
     keep: list[list[str]] = []
@@ -172,6 +152,7 @@ def scrub_text(text: str, old: str) -> str:
     out = re.sub("([：:])[；;。]+", lambda m: m.group(1), out)
     out = re.sub("[；;]+(?=。|" + NL + "|$)", "", out)
     out = re.sub("^[；;。]+", "", out, flags=re.M)
+    out = re.sub(r"^[^：:\n]{1,8}[：:]\s*$", "", out, flags=re.M)
     return out.strip()
 
 
@@ -187,16 +168,43 @@ def scrub_notebook(store: Store, old: str) -> bool:
 
 
 def without_forgotten(text: str, at: str, items: list[dict]) -> str:
-    """一条聊天记录里，说到「TA 之后亲手让忘掉 / 更正的事」的那半句拿掉。TA 忘掉之后又说起的不动。"""
+    text = text or ""
     for f in items:
-        if (at or "") < f["at"]:
+        if (at or "") <= f["at"] and text.strip() != f["new"]:
             text = scrub_text(text, f["old"])
     return text
 
 
+def redact_fields(row: dict, at: str, items: list[dict], *fields: str) -> dict:
+    """Redact strings or string lists in derived summaries without changing the stored source."""
+    out = dict(row)
+    for k in fields:
+        val = out.get(k)
+        if isinstance(val, str):
+            out[k] = without_forgotten(val, at, items)
+        elif isinstance(val, list):
+            out[k] = [text for v in val if isinstance(v, str) and (text := without_forgotten(v, at, items))]
+    return out
+
+
+def context_entries(store: Store, rows: list[dict], historical_intent: bool = False) -> list[dict]:
+    gone = forgotten(store)
+    planned = not historical_intent and (store.profile().get("north_star") or store.c.execute("SELECT 1 FROM wish LIMIT 1").fetchone())
+    out = []
+    for m in rows:
+        if planned and m["source"] == "onboarding" and m["kind"] == "intent":
+            continue
+        # Explicit current text can reintroduce a fact, even if an older copy was forgotten.
+        at = m["updated_at"] if m["source"] in Store.PROTECTED_SOURCES else m["created_at"]
+        text = without_forgotten(m["text"], at, gone)
+        if text:
+            out.append({**m, "text": text})
+    return out
+
+
 def blocked(text: str, items: list[dict], day: str) -> bool:
-    """夜里整理想新记的这一条，是不是 TA 在那天之后亲手删掉的（不带新说法的才算）。"""
-    return any(not f["new"] and f["at"][:10] >= day and _dice(text, f["old"]) >= 0.6 for f in items)
+    return any(f["at"][:10] >= day and text.strip() != f["new"] and scrub_text(text, f["old"]) != text
+               for f in items)
 
 
 # ---------------------------------------------------------------- 给对话用的整份记忆 ----
@@ -214,7 +222,7 @@ GUESS_SHOWN = 5
 def memory_doc(store: Store, budget: int = MEM_BUDGET) -> tuple[str, set]:
     """返回 (放进系统提示的整份记忆, 放进去了的记忆 id)。"""
     from .portrait import cat_of
-    rows = store.memories(statuses=("active",), limit=400)          # 新的在前
+    rows = context_entries(store, store.memories(statuses=("active",), limit=400))          # 新的在前
     groups = {c: [] for c in CAT_ORDER}
     for m in rows:
         groups[cat_of(m)].append(m)
@@ -233,7 +241,7 @@ def memory_doc(store: Store, budget: int = MEM_BUDGET) -> tuple[str, set]:
             lines.append(line)
         if lines:
             parts.append(f"{CAT_TITLE[c]}：" + NL + NL.join(lines))
-    guesses = store.memories(statuses=("guess",), limit=GUESS_SHOWN)
+    guesses = context_entries(store, store.memories(statuses=("guess",), limit=GUESS_SHOWN))
     if guesses:
         parts.append("待确认的猜测（不能当事实说；别专门去问，TA 聊到相关的事时可以顺口确认一句）：" + NL
                      + NL.join("- " + m["text"] for m in guesses))

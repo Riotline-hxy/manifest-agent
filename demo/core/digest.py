@@ -60,10 +60,14 @@ PROMPT = """你在为「显化陪伴」应用做每天一次的记忆整理。�
 
 
 def material(st: Store, day: str) -> dict:
+    gone = memory.forgotten(st)
     msgs = st.msgs_on(day)
     user_lines, long_pastes = [], 0
     convo = []
     for m in msgs:
+        m = memory.redact_fields(m, m["created_at"], gone, "content")
+        if not m["content"]:
+            continue
         if m["role"] == "user":
             if len(m["content"]) > LONG_PASTE:
                 long_pastes += 1
@@ -75,9 +79,9 @@ def material(st: Store, day: str) -> dict:
             convo.append(agent_name(st.profile()) + "：" + clip(m["content"], 160))
     recs = [r for r in st.records(300) if r["day"] == day]
     done = [s for s in st.steps(300) if s["status"] == "done" and (s.get("done_at") or "")[:10] == day]
-    added = [s for s in st.steps(300) if (s.get("created_at") or "")[:10] == day]
+    added = [s for s in st.steps(300) if (s.get("created_at") or "")[:10] == day and not s["habit_id"]]
     scenes = [dict(r) for r in st.c.execute(
-        "SELECT scene FROM scene_run WHERE status='done' AND substr(created_at,1,10)=?", (day,))]
+        "SELECT scene FROM scene_run WHERE status='done' AND substr(COALESCE(done_at,created_at),1,10)=?", (day,))]
     moments = [dict(r) for r in st.c.execute(
         "SELECT m.text, m.feeling, COALESCE(w.title, '') AS title FROM moment m LEFT JOIN wish w ON w.id=m.wish_id WHERE m.day=?", (day,))]
     for m in moments:   # 用户亲手写下的瞬间，也是 TA 的原话
@@ -124,11 +128,11 @@ def run(st: Store, day: str | None = None, use_model: bool = True) -> dict:
         mark()
         return {"day": day, "skipped": True, "reason": "这一天没有可整理的内容"}
 
-    existing = st.memories(statuses=("active", "guess"), limit=60)
+    existing = memory.context_entries(st, st.memories(statuses=("active", "guess"), limit=60))
     mem_txt = "\n".join(
         f"- id={m['id']} [{m['kind']}]{' [保护]' if m['source'] in PROTECTED else ''}{' [猜测]' if m['status'] == 'guess' else ''} {m['text']}"
         for m in existing) or "（无）"
-    gone = memory.forgotten(st, days=45, limit=12)
+    gone = memory.forgotten(st)
     lines = [f"日期：{day}", "", "## 对话"] + (mat["convo"] or ["（没有聊天）"])
     if mat["records"]:
         lines += ["", "## 记录"] + [f"- [{ {'rest': '休息日'}.get(r['type'], r['type'])}] {r['text']}" for r in mat["records"]]
@@ -136,32 +140,33 @@ def run(st: Store, day: str | None = None, use_model: bool = True) -> dict:
         lines += ["", "## 完成的小步"] + [f"- {s['title']}" for s in mat["done"]]
     if mat["added"]:
         lines += ["", "## 新加的小步"] + [f"- {s['title']}" for s in mat["added"]]
-    if mat["scenes"]:
-        lines += ["", "## 练习"] + [f"- {s['scene']}" for s in mat["scenes"]]
+    from .flows import FIELDS
+    visible_scenes = [s for s in mat["scenes"] if s["scene"] not in FIELDS]
+    if visible_scenes:
+        lines += ["", "## 练习"] + [f"- {s['scene']}" for s in visible_scenes]
     if mat.get("moments"):
         lines += ["", "## 瞬间（用户亲手留下的）"] + [f"- {'[' + m['title'] + '] ' if m['title'] else ''}{m['text']}" + (f"（感受：{m['feeling']}）" if m["feeling"] else "")
                                                      for m in mat["moments"]]
     if mat.get("kicks"):
         lines += ["", "## 两分钟启动记忆（TA 勾选让你记住的启动经历）"] + [k["text"] for k in mat["kicks"]]
     lines += ["", "## 已有记忆", mem_txt]
-    if gone:
-        lines += ["", "## TA 亲手删掉或更正过的（不要再记回去，也不要写进笔记本；除非 TA 这一天自己又明确说起）",
-                  memory.forgotten_text(gone)]
-    old_nb = (st.profile().get("notebook") or {}).get("text") or ""
+    prev_nb = st.profile().get("notebook") or {}
+    old_nb = memory.without_forgotten(prev_nb.get("text"), prev_nb.get("day") or prev_nb.get("updated_at"), gone)
     lines += ["", "## 笔记本（上一版）", old_nb or "（还没有，今天开始写）"]
 
+    # 生活练习只参与次数统计，完成本身不足以推断用户遇到了什么。
+    use_model = use_model and has_material({**mat, "scenes": visible_scenes})
     out = llm.complete_json([{"role": "system", "content": PROMPT.replace("{name}", agent_name(st.profile()))},
                              {"role": "user", "content": clip("\n".join(lines), 12000)}], timeout=90) if use_model else None
 
     applied, rejected, page = [], [], None
     if out:
+        gone = memory.forgotten(st)
+        out = memory.redact_fields(out, day, gone, "summary", "highlights", "portrait", "notebook")
         summary = clip(str(out.get("summary") or ""), 80)
         highlights = [clip(str(h), 24) for h in (out.get("highlights") or [])][:3]
         applied, rejected = apply(st, out.get("ops") or [], {m["id"]: m for m in existing}, mat, day, gone)
         nb = str(out.get("notebook") or "").strip()
-        for f in gone:      # 模型还是把 TA 删掉的事写回了笔记本：拿掉
-            if not f["new"] and f["at"][:10] >= day:
-                nb = memory.scrub_text(nb, f["old"])
         if len(nb) >= 20 and nb != old_nb:
             st.set_profile({"notebook": {"text": clip(nb, 1600), "updated_at": now().isoformat(timespec="seconds"), "day": day, "by": "digest"}})
         pt = clip(str(out.get("portrait") or "").strip(), 40)
@@ -201,14 +206,14 @@ def apply(st: Store, ops: list, known: dict, mat: dict, day: str, gone: list | N
         kind = op.get("kind") if op.get("kind") in KINDS else "insight"
         evidence = clip(str(op.get("evidence") or ""), 200).strip()
         target = known.get(str(op.get("id") or ""))
+        if act in ("ADD", "UPDATE") and text and memory.blocked(text, gone or [], day):
+            rejected.append({"op": act, "text": text, "why": "user forgot or corrected this"})
+            continue
         if act == "ADD":
             if not text:
                 continue
             if any(text == m["text"] for m in known.values()):
                 rejected.append({"op": act, "text": text, "why": "duplicate"})
-                continue
-            if memory.blocked(text, gone or [], day):     # TA 亲手删掉的事，不从当天的对话里再记回来
-                rejected.append({"op": act, "text": text, "why": "user forgot this"})
                 continue
             if kind != "event":      # 几乎一字不差的同一件事不再多记一条（带日期的事件除外：不同日子的事可以很像）
                 near = st.similar(text, k=1)
@@ -225,8 +230,8 @@ def apply(st: Store, ops: list, known: dict, mat: dict, day: str, gone: list | N
             m = st.add_memory(text, kind, "digest", "guess" if is_guess else "active", cat=cat)
             applied.append({"op": "ADD", "text": m["text"], "kind": kind, "status": m["status"]})
         elif act in ("UPDATE", "DELETE"):
-            if not target:
-                rejected.append({"op": act, "text": text, "why": "unknown id"})
+            if not target or not (current := st.get_memory(target["id"])) or current["updated_at"] != target["updated_at"]:
+                rejected.append({"op": act, "text": text, "why": "unknown or changed memory"})
                 continue
             if target["source"] in PROTECTED and not (evidence and evidence in said):
                 rejected.append({"op": act, "text": target["text"], "why": "protected without verbatim evidence"})

@@ -9,10 +9,11 @@ import { townSVG, napSVG, townHint, affordable, COIN_SVG } from "./town.js";
 import { catOf } from "./journey.js";
 import { renderGate } from "./views/gate.js";
 import { openNameSheet } from "./look.js";
+import { openLoopFlow } from "./loopflow.js";
 import { renderOnboarding } from "./views/onboarding.js";
 import { takeCarry, dropCarry } from "./views/trial.js";
 import { renderChat } from "./views/chat.js";
-import { renderPlan } from "./views/plan.js";
+import { renderPlan, setPlanTab, planTab } from "./views/plan.js";
 import { renderTown } from "./views/town.js";
 import { renderMoments } from "./views/moments.js";
 import { renderIdeas } from "./views/ideas.js";
@@ -37,7 +38,7 @@ const VIEWS = { chat: renderChat, plan: renderPlan, moments: renderMoments, town
 const ALIAS = { growth: "town", goodnews: "moments" };   // 旧链接：成长进化 → 我的小镇；好消息 → 瞬间
 const routeOf = (h) => ALIAS[h] || h;
 // 每日任务的图标（点一下去哪儿做由后端的 go 决定）
-const DAILY_TILE = { act: ["flag", "var(--c-orange)"], act3: ["flag", "var(--c-orange)"], wish2: ["compass", "var(--c-orange)"], habit2: ["clock", "var(--c-mint)"],
+const DAILY_TILE = { today0: ["calendar", "var(--c-sky)"], allday: ["checkc", "var(--c-mint)"], act: ["flag", "var(--c-orange)"], act3: ["flag", "var(--c-orange)"], wish2: ["compass", "var(--c-orange)"], habit2: ["clock", "var(--c-mint)"],
   moment: ["camera", "var(--c-pink)"], record2: ["camera", "var(--c-pink)"],
   pick: ["wind", "var(--c-mint)"], practice: ["wind", "var(--c-mint)"], read: ["book", "var(--c-coral)"], plan: ["plus", "var(--c-sky)"] };
 
@@ -78,9 +79,10 @@ function applyProfileLook() {
   setAgentLook(lookOf(p));
 }
 
-async function boot() {
+async function boot({ detail } = {}) {
   state.ready = false;
-  const r = routeOf(location.hash.slice(1));
+  const r = detail?.startPlan ? "plan" : routeOf(location.hash.slice(1));
+  if (detail?.startPlan) history.replaceState(null, "", "#plan");
   state.route = VIEWS[r] && r !== "article" ? r : "chat";
   try {
     const me = await api.me();
@@ -115,9 +117,10 @@ async function boot() {
       } catch {}
     }
     state.ready = true;
-    const splash = shouldSplash();   // 每次打开 App 先见到小光（看的是进来时的地址，要在画外壳之前判断）
+    const splash = !detail?.startPlan && shouldSplash();   // 每次打开 App 先见到小光（看的是进来时的地址，要在画外壳之前判断）
     drawShell();
     if (splash) showSplash();
+    if (detail?.startPlan) openLoopFlow({ mode: state.data?.loop?.wishes?.length ? "replan" : "new", opening: detail.opening });
     // 到点的提醒：页面开着就 30 秒问一次；在对话页时把新消息画出来
     startPulse(() => { if (state.route === "chat") drawView(); });
     syncPush();
@@ -209,9 +212,16 @@ function drawRail() {
       const mHide = (i && j) || id === "town" ? "m-more" : "";
       return `<button class="nav-item ${on ? "active" : ""} ${mHide}" data-nav="${id}" aria-label="${label}">${icon(ic)}${badge}<span class="lbl">${label}</span></button>`;
     }).join("")}`).join("")}
+    ${state.route === "plan" ? [["exit", "退出", "back"], ["star", "北极星", "star"], ["week", "时间表", "calendar"]].map(([k, l, ic]) =>
+      `<button class="nav-item lp-only ${k !== "exit" && planTab() === k ? "active" : ""}" data-lp="${k}" aria-label="${l}">${icon(ic)}<span class="lbl">${l}</span></button>`).join("") : ""}
     <button class="nav-item m-only ${state.route === "space" ? "active" : ""}" data-nav="space" aria-label="我的空间">${icon("user")}${dot.space ? `<span class="dot">${dot.space}</span>` : ""}<span class="lbl">我的空间</span></button>
     <div class="spacer"></div>
     <button class="me-av ${state.route === "space" ? "active" : ""}" data-act="account" title="我的空间" aria-label="我的空间">${esc((d.profile?.nickname || state.user?.username || "我").slice(0, 1))}</button>`;
+  rail.classList.toggle("loop-mode", state.route === "plan");   // 手机：蜕变计划里底栏换成 退出 / 北极星 / 时间表
+  rail.querySelectorAll("[data-lp]").forEach((b) => b.addEventListener("click", () => {
+    if (b.dataset.lp === "exit") return go("chat");
+    setPlanTab(b.dataset.lp);
+  }));
   rail.querySelectorAll("[data-nav]").forEach((b) => b.addEventListener("click", () => go(b.dataset.nav)));
   rail.querySelector("[data-act=account]").addEventListener("click", () => go("space"));
 }
@@ -232,11 +242,14 @@ function drawTop() {
     <span class="spacer"></span>
     <button class="stat coin" data-coin-target data-nav="town" aria-label="金币 ${g.coins ?? 0}，去我的小镇">${COIN_SVG}<span class="num" data-coin-num data-v="${shown}">${shown}</span>
       <span class="tip"><b>金币 ${g.coins ?? 0}</b>用来在小镇里盖房子、种树、铺路。完成小步、习惯打卡、练习、留下瞬间和每日任务都会给；和${aname()}聊天只给经验。</span></button>
+    ${["chat", "town"].includes(state.route) ? `<button class="icon-btn" data-calendar title="打开时间表" aria-label="打开时间表">${icon("calendar")}</button>` : ""}
     <button class="stat lvst" data-xp-target data-nav="town" aria-label="等级 ${lv.lv}"><span class="lvl" style="--p:${Math.round(lv.pct * 100)}"><b>${lv.lv}</b></span><span class="sub">Lv</span>
       <span class="tip"><b>等级 ${lv.lv}</b>再 ${lv.to_next ?? 0} 经验升到 Lv ${lv.lv + 1}。今天 +${g.today?.total ?? 0} 经验。前几级很快，往后每级多一点；升级会解锁新建筑和更大的地。</span></button>
     <button class="icon-btn ${open ? "on" : ""}" data-act="panel" title="${open ? "收起" + aname() + "" : "打开" + aname() + ""}">${icon("panel")}</button>`;
-  setTimeout(() => countUp(top.querySelector("[data-coin-num]"), g.coins ?? 0), prev != null && Number(prev) !== g.coins ? 950 : 0);
+  const coinNumber = top.querySelector("[data-coin-num]");
+  setTimeout(() => countUp(coinNumber, g.coins ?? 0), prev != null && Number(prev) !== g.coins ? 950 : 0);
   top.querySelectorAll("[data-nav]").forEach((b) => b.addEventListener("click", () => go("town")));
+  top.querySelector("[data-calendar]")?.addEventListener("click", () => go("plan", { tab: "week" }));
   top.querySelector("[data-act=panel]").addEventListener("click", () => togglePanel());
   top.querySelector("[data-act=menu]").addEventListener("click", () => toggleDrawer(true));
   top.querySelector("[data-back]")?.addEventListener("click", (e) => go(e.currentTarget.dataset.back));
@@ -259,7 +272,7 @@ function drawPanel(rebuild = false) {
         <button class="nm nm-edit" data-act="rename" title="给它改个名字" aria-label="给它改个名字"><span class="nm-t">${aname()}</span>${icon("edit")}</button>
         <div class="st"><i></i><span data-agent-status>${MOOD_TEXT["02"]}</span></div>
       </div>
-      <div class="panel-tabs"><div class="tabs">${[["today", "今天"], ["daily", "每日任务"], ["log", "动态"]].map(([k, l]) =>
+      <div class="panel-tabs"><div class="tabs">${[["today", "今天"], ["routine", "例行"], ["daily", "每日任务"], ["log", "动态"]].map(([k, l]) =>
         `<button data-tab="${k}" class="${panelTab === k ? "on" : ""}">${l}</button>`).join("")}<span class="ind"></span></div></div>
       <div class="panel-body"></div>`;
     panelBall = mountBall(panel.querySelector(".p-ball"), { size: 104 });
@@ -295,37 +308,43 @@ function pickCheer(d, prev = null) {
   return aff.length ? { kind: "affirm", text: aff[Math.floor(Math.random() * aff.length)] } : you;
 }
 
-// 「今天」：每个愿望一栏。收起时只剩标题和进度，点栏目展开看全部小步（今天安排的排前面）；安排只是提醒，不过期、不按日期筛
-const openWish = new Set();
-let advanced = "";   // 刚勾掉一步的那个愿望：下一步滑进来
+// 「今天」：今天日程表上的卡，按时间排，圆圈直接打勾（和时间表是同一份数据）。没排卡时给一个去排的入口
+let justDone = "";
 
-function wishStepsHTML(d) {
-  const ws = d.journey?.wishes || [];
-  if (!ws.length) return `<div class="wg-empty">还没有愿望。<button class="btn btn-sm btn-ghost" data-go="plan">去定一个</button></div>`;
-  const all = [...(d.steps || [])].reverse();   // 服务端是新的在前；这里按加进来的先后，最早的那步排第一
-  const html = ws.map((w) => {
-    const mine = all.filter((s) => s.wish_id === w.id || (!s.wish_id && w.id === ws[0].id));
-    const today = d.journey?.today;
-    const todo = mine.filter((s) => s.status === "todo").sort((a, b) => (b.scheduled_day === today) - (a.scheduled_day === today));
-    const done = mine.filter((s) => s.status === "done").sort((a, b) => (b.done_at || "").localeCompare(a.done_at || ""));
-    const open = openWish.has(w.id), total = todo.length + done.length, cat = catOf(w.category);
-    const rows = (open ? todo : []).map((s, i) => `<div class="ws" style="--i:${i}">
-      <button class="ck" data-step-done="${esc(s.id)}" aria-label="完成「${esc(s.title)}」">${icon("check")}</button><span class="t">${esc(s.title)}</span>${s.scheduled_day === today ? `<span class="ws-day">今天</span>` : ""}</div>`).join("");
-    const more = open
-      ? `${done.slice(0, 6).map((s) => `<div class="ws done">${icon("check")}<span class="t">${esc(s.title)}</span></div>`).join("")}
-         ${done.length > 6 ? `<div class="ws-note">还有 ${done.length - 6} 个完成的，在蜕变计划里</div>` : ""}
-         <form class="ws-add" data-wg-add="${esc(w.id)}"><input class="field" maxlength="40" placeholder="加一个小步" aria-label="给「${esc(w.title)}」加一个小步"><button class="icon-btn sm" aria-label="加进去">${icon("plus")}</button></form>`
-      : "";
-    return `<section class="wg ${open ? "open" : ""} ${advanced === w.id ? "advanced" : ""}" data-wg="${esc(w.id)}">
-      <button class="wg-h" data-wg-toggle="${esc(w.id)}" aria-expanded="${open}">${tile(cat.icon, cat.color, 28)}<span class="wg-t">${esc(w.title)}</span>
-        ${total ? `<span class="wg-n">${done.length}/${total}</span>` : ""}<span class="wg-chev">${icon("chevron")}</span></button>
-      ${total ? `<span class="wg-bar" aria-hidden="true"><i style="width:${Math.round((done.length / total) * 100)}%;background:${cat.color}"></i></span>` : ""}
-      ${open ? `<div class="wg-list">${rows}${!todo.length ? `<div class="ws-all">${total ? `${icon("checkc")}这个愿望的小步都做完了` : "还没有小步"}</div>
-` : ""}${more}</div>` : ""}
-    </section>`;
-  }).join("");
-  advanced = "";
-  return html;
+function todayHTML(d) {
+  const cards = d.loop?.today_cards || [];
+  const ws = Object.fromEntries((d.loop?.wishes || []).map((w) => [w.id, w]));
+  if (!cards.length) {
+    return `<div class="td-empty"><b>今天的日程表还空着</b><span>从待安排里拖几张到今天，做完回来打勾。</span>
+      <button class="btn btn-sm btn-ghost" data-go-week>去排今天的日程</button></div>`;
+  }
+  const done = cards.filter((c) => c.status === "done").length;
+  const now = nowIso().slice(11, 16);
+  const next = cards.find((c) => c.status === "todo" && c.start_at >= now);
+  return `<div class="td-prog"><span><b>${done}</b>/${cards.length} 张做完</span><i><em style="width:${Math.round((done / cards.length) * 100)}%"></em></i></div>
+    <div class="td-list">${cards.map((c) => {
+      const w = ws[c.wish_id], col = w ? catOf(w.category).color : "var(--text-4)";
+      return `<div class="td ${c.status === "done" ? "done" : ""} ${c === next ? "next" : ""} ${justDone === c.id ? "just" : ""}" style="--c:${col}">
+        <time>${c.start_at}</time>
+        <button class="td-ck" data-td="${esc(c.id)}" data-done="${c.status === "done" ? 1 : 0}" aria-label="${c.status === "done" ? "撤销" : "做完了"}：${esc(c.title)}">${icon("check")}</button>
+        <span class="td-t"><b>${esc(c.title)}</b><small>${c.minutes} 分钟${w ? ` · ${esc(w.title)}` : ""}${c === next ? " · 下一件" : ""}</small></span>
+      </div>`;
+    }).join("")}</div>`;
+}
+
+function bindToday(panel, body) {
+  body.querySelector("[data-go-week]")?.addEventListener("click", () => { state.planTab = "week"; go("plan"); });
+  body.querySelectorAll("[data-td]").forEach((b) => b.addEventListener("click", async () => {
+    const row = b.closest(".td");
+    if (row.classList.contains("checking")) return;
+    row.classList.add("checking");
+    const undo = b.dataset.done === "1";
+    try {
+      const out = await api.loop(undo ? "undone" : "done", { id: b.dataset.td });
+      if (!undo) { burstAt(b, 18); flyGain(b, out.xp); celebrate(); justDone = b.dataset.td; }
+      setTimeout(() => { setData(out); justDone = ""; }, undo ? 0 : 380);
+    } catch (e) { row.classList.remove("checking"); toast(e.message, "err"); }
+  }));
 }
 
 function dailyHTML(d) {
@@ -340,7 +359,7 @@ function dailyHTML(d) {
     <div class="dq-total"><span>已拿到</span><b>${dl.got.xp}/${dl.max.xp}</b><small>经验</small><b>${dl.got.coins}/${dl.max.coins}</b>${COIN_SVG}<i style="width:${Math.round((dl.got.coins / (dl.max.coins || 1)) * 100)}%"></i></div>
     <div class="dq-list">${dl.tasks.map((q) => { const [ic, col] = DAILY_TILE[q.id] || ["sparkles", "var(--accent)"]; return `<button class="dq ${q.done ? "done" : ""} ${q.rest ? "rest" : ""}" data-go="${q.go}">
       ${q.rest ? tile("moon", "var(--c-violet)", 34) : tile(ic, col, 34)}
-      <span class="dq-main"><b>${esc(q.label)}</b>${q.rest ? "<small>今天休息，先放着</small>" : ""}</span>
+      <span class="dq-main"><b>${esc(q.label)}</b>${q.rest ? "<small>今天休息，先放着</small>" : q.prog && !q.done ? `<small>已做完 ${q.prog[0]}/${q.prog[1]}</small>` : ""}</span>
       <span class="dq-r">${q.done ? icon("check") : q.rest ? "休息中" : `<span>+${q.xp} 经验</span><span>+${q.coins}${COIN_SVG}</span>`}</span></button>`; }).join("")}</div>
     <div class="dq-bonus ${dl.bonus.done ? "done" : ""}"><span class="dq-dots">${dl.tasks.map((q) => `<i class="${q.done || q.rest ? "on" : ""}"></i>`).join("")}</span>
       <span>${dl.bonus.done ? "四件都做到了" : "四件都做到"}</span><b>+${dl.bonus.xp} 经验 · +${dl.bonus.coins}${COIN_SVG}</b></div>`;
@@ -359,13 +378,14 @@ function drawPanelBody(panel) {
       ${L ? `<div class="cheer say-${L.kind} flip" data-say-next role="button" tabindex="0" aria-label="换一句">
         <div class="k">${icon(L.kind === "you" ? "leaf" : "heart")}${L.kind === "you" ? "最近的你" : "对自己说"}</div>
         <div class="t">${esc(L.text)}</div></div>` : ""}
-      ${isResting() ? `<button class="p-rest" data-rest-panel>${napSVG()}<span><b>今天是偷懒日</b>小步都先放着，不着急</span></button>` : ""}
-      <div class="sec-title p-sec">愿望的小步</div>
-      <div class="wg-wrap">${wishStepsHTML(d)}</div>
-      ${routinesHTML(d)}
+      ${isResting() ? `<button class="p-rest" data-rest-panel>${napSVG()}<span><b>今天是偷懒日</b>今天的卡挪到了明天，不着急</span></button>` : ""}
+      <div class="sec-title p-sec">今天的日程</div>
+      ${todayHTML(d)}
       ${guesses.map((m) => `<div class="p-card"><div class="k">${aname()}猜的，对吗？</div><div class="t">${esc(m.text)}</div>
         <div class="guess-acts"><button class="btn btn-sm btn-good" data-confirm="${esc(m.id)}">对</button>
         <button class="btn btn-sm btn-ghost" data-reject="${esc(m.id)}">不太对</button></div></div>`).join("")}`;
+  } else if (panelTab === "routine") {
+    body.innerHTML = routinesHTML(d);
   } else if (panelTab === "daily") {
     body.innerHTML = dailyHTML(d);
   } else {
@@ -375,7 +395,7 @@ function drawPanelBody(panel) {
   body.querySelector("[data-rules]")?.addEventListener("click", () => openRules());
   body.querySelector("[data-rest-panel]")?.addEventListener("click", () => openLazy({ onDone: drawView }));
   bindRoutines(body);
-  bindWishSteps(panel, body);
+  bindToday(panel, body);
   // 点一下换一句
   const card = body.querySelector("[data-say-next]");
   const next = () => { cheerPick = pickCheer(d, cheerPick); drawPanelBody(panel); body.querySelector(".cheer")?.classList.add("swap"); };
@@ -391,41 +411,6 @@ function drawPanelBody(panel) {
   }));
 }
 
-// 面板里勾小步、加小步：和蜕变计划是同一份数据；计划页自己订阅了数据，开着就会就地更新
-function bindWishSteps(panel, body) {
-  const synced = (out) => { setData(out); };
-  body.querySelectorAll("[data-wg-toggle]").forEach((b) => b.addEventListener("click", () => {
-    const id = b.dataset.wgToggle;
-    openWish.has(id) ? openWish.delete(id) : openWish.add(id);
-    drawPanelBody(panel);
-    if (openWish.has(id)) body.querySelector(`[data-wg="${CSS.escape(id)}"] .ws-add input`)?.focus({ preventScroll: true });
-  }));
-  body.querySelectorAll("[data-step-done]").forEach((b) => b.addEventListener("click", async () => {
-    const row = b.closest(".ws");
-    if (row.classList.contains("checking")) return;
-    row.classList.add("checking");
-    const wid = b.closest("[data-wg]").dataset.wg;
-    try {
-      const out = await api.step("done", { id: b.dataset.stepDone });
-      burstAt(b, 18);
-      flyGain(b, out.xp);
-      celebrate();
-      setTimeout(() => { advanced = wid; synced(out); }, 420);
-    } catch (e) { row.classList.remove("checking"); toast(e.message, "err"); }
-  }));
-  body.querySelectorAll("[data-wg-add]").forEach((f) => f.addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const input = f.querySelector("input");
-    const title = input.value.trim();
-    if (!title) return input.focus();
-    try {
-      synced(await api.step("add", { title, wish_id: f.dataset.wgAdd }));
-      panel.querySelector(`[data-wg="${CSS.escape(f.dataset.wgAdd)}"] .ws-add input`)?.focus({ preventScroll: true });
-    } catch (err) { toast(err.message, "err"); }
-  }));
-}
-
-// ---------------------------------------------------------------- 主题 ----
 export function themeCard(t, on) {
   return `<button class="theme-card ${on ? "on" : ""}" data-theme-id="${t.id}">
     <div class="prev" style="background:linear-gradient(160deg, ${t.swatch[0]}, ${t.swatch[1]})">

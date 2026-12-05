@@ -1,7 +1,7 @@
 // 时间线（小光面板的「动态」、我的空间的「时间线」共用）：一条竖线把一天从早串到晚。
 // 小事是线上的一个点；大一点的事（盖了房子、到达里程碑、开始一段旅程、做完练习、每日任务全做到）是挂在线上的卡片；
 // 今天的最后有一个亮着的「现在」，之后还没到的例行任务画在虚线上。
-import { esc, icon, tile, fmtDay } from "./ui.js";
+import { esc, icon, fmtDay } from "./ui.js";
 
 const KIND = {
   plan: ["flag", "var(--c-orange)"], step: ["flag", "var(--c-orange)"], record: ["moon", "var(--c-violet)"],
@@ -14,15 +14,11 @@ const big = (a) => ["town", "scene", "daily"].includes(a.kind) || /^(到达|开�
 const hm = (iso) => (iso || "").slice(11, 16);
 const weekday = (day) => "周" + WEEK[new Date(day + "T12:00:00").getDay()];
 
+// 每条一样的一行：时间 · 一个小图标 · 做了什么。大事（盖房子、到达里程碑、做完练习……）只是字加粗，不另画卡片
 function row(a, i) {
   const [ic, col] = KIND[a.kind] || ["checkc", "var(--accent)"];
-  if (!big(a)) {
-    return `<li class="tl-it" style="--c:${col};--i:${i}"><i class="tl-dot"></i><time>${hm(a.at)}</time><span class="tl-t">${esc(a.text)}</span></li>`;
-  }
-  const [head, ...rest] = (a.text || "").split("：");
-  const title = rest.join("：") || head, sub = rest.length ? head : "";
-  return `<li class="tl-it big" style="--c:${col};--i:${i}"><i class="tl-dot"></i><time>${hm(a.at)}</time>
-    <div class="tl-card">${tile(ic, col, 32)}<div><b>${esc(title)}</b>${sub ? `<small>${esc(sub)}</small>` : ""}</div></div></li>`;
+  return `<li class="tl-it ${big(a) ? "big" : ""}" style="--c:${col};--i:${i}"><time>${hm(a.at)}</time>
+    <span class="tl-ic">${icon(ic)}</span><span class="tl-t">${esc(a.text)}</span></li>`;
 }
 
 /**
@@ -75,8 +71,8 @@ export function timelineHTML(acts, { sums = {}, tasks = [], today = "", now = ""
         ${s && (s.xp || s.coins) ? `<em>${s.xp ? `+${s.xp} 经验` : ""}${s.xp && s.coins ? " · " : ""}${s.coins ? `+${s.coins} 金币` : ""}</em>` : ""}</header>
       <ol class="tl-list">
         ${items.map(row).join("")}
-        ${isToday ? `<li class="tl-it now"><i class="tl-dot"></i><time>${hm(now) || "现在"}</time><span class="tl-t">现在</span></li>
-          ${later.map((t) => `<li class="tl-it later"><i class="tl-dot"></i><time>${hm(t.run_at)}</time><span class="tl-t">${esc(t.title)}<small>${icon("clock")}例行任务</small></span></li>`).join("")}` : ""}
+        ${isToday ? `<li class="tl-it now"><time>${hm(now) || "现在"}</time><span class="tl-ic"></span><span class="tl-t">现在</span></li>
+          ${later.map((t) => `<li class="tl-it later" style="--c:var(--c-sky)"><time>${hm(t.run_at)}</time><span class="tl-ic">${icon("clock")}</span><span class="tl-t">${esc(t.title)}<small>例行任务</small></span></li>`).join("")}` : ""}
       </ol></section>`;
   }).join("");
 }

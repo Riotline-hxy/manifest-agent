@@ -11,7 +11,7 @@ import os
 import threading
 from datetime import timedelta
 
-from . import llm
+from . import llm, memory
 from .store import Store
 from .util import agent_name, clip, day_key, iso, now, parse_iso
 
@@ -101,7 +101,9 @@ def get(st: Store, spawn: bool = True) -> dict:
     if c.get("kind") == "you" and c.get("text"):
         at = parse_iso(c.get("at"))
         if at and (now() - at).days < YOU_KEEP_DAYS:
-            you = {"text": c["text"], "at": c["at"]}
+            text = memory.without_forgotten(c["text"], c["at"], memory.forgotten(st))
+            if text == c["text"]:
+                you = {"text": text, "at": c["at"]}
     return {"you": you, "affirm": affirmations(st)}
 
 
